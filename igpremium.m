@@ -14,20 +14,16 @@ static int gFd = -1;
 static char gBuf[8000];
 static size_t gBufLen = 0;
 static id gTV = nil;
-static __thread int tDepth = 0;
 static volatile int gDirty = 0;
+static volatile int gInHook = 0;
 static int gTicks = 0;
 
 static SEL S(const char *n) { return sel_registerName(n); }
-static id CLS(const char *n) { return (id)objc_getClass(n); }
+static id  CLS(const char *n) { return (id)objc_getClass(n); }
 
 static id call0(id o, const char *s) {
     if (!o) return nil;
     return ((id(*)(id, SEL))objc_msgSend)(o, S(s));
-}
-static id call1(id o, const char *s, id a) {
-    if (!o) return nil;
-    return ((id(*)(id, SEL, id))objc_msgSend)(o, S(s), a);
 }
 static void void1(id o, const char *s, id a) {
     if (!o) return;
@@ -47,44 +43,31 @@ static int ciHas(const char *h, const char *n) {
 
 static int isCL(const char *s) { return s && ciHas(s, "cheatlimit"); }
 
-/* 只认 cheat 相关的键，其余全当噪声丢掉 */
-static int susKey(const char *s) {
-    size_t n;
-    if (!s) return 0;
-    n = strlen(s);
-    if (n < 4 || n > 90) return 0;
-    if (ciHas(s, "cheat")) return 1;
-    if (ciHas(s, "vip")) return 1;
-    return 0;
+/* 键名只从 NSString 取，绝不走 description，避免递归 */
+static const char *KS(id key) {
+    if (!key) return NULL;
+    if ([key isKindOfClass:[NSString class]]) return [(NSString *)key UTF8String];
+    return NULL;
 }
 
-static const char *CS(id o) {
-    const char *r = "(?)";
-    if (!o) return "(nil)";
-    if (tDepth > 6) return "(deep)";
-    tDepth++;
-    if ([o isKindOfClass:[NSString class]]) {
-        r = [(NSString *)o UTF8String];
-    } else {
-        id d = call0(o, "description");
-        if ([d isKindOfClass:[NSString class]]) r = [(NSString *)d UTF8String];
-    }
-    tDepth--;
-    return r ? r : "(null)";
+/* 值只对 NSString / NSNumber 做转换，其它一律给类名，零递归风险 */
+static const char *VS(id v) {
+    if (!v) return "(nil)";
+    if ([v isKindOfClass:[NSString class]]) return [(NSString *)v UTF8String];
+    if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v stringValue].UTF8String;
+    return "(obj)";
 }
 
 static CDRect getBounds(id v) {
     CDRect r = { 0, 0, 375, 812 };
     if (!v) return r;
-    r = ((CDRect(*)(id, SEL))objc_msgSend)(v, S("bounds"));
-    return r;
+    return ((CDRect(*)(id, SEL))objc_msgSend)(v, S("bounds"));
 }
 
 static void L(const char *fmt, ...) {
-    char tmp[1024];
+    char tmp[900];
     va_list ap;
-    size_t n;
-    size_t keep;
+    size_t n, keep;
 
     va_start(ap, fmt);
     vsnprintf(tmp, sizeof(tmp), fmt, ap);
@@ -132,10 +115,10 @@ static void buildOverlay(void) {
     tv = call0(tv, "init");
     if (!tv) return;
 
-    f.x = 6; f.y = 50; f.w = W - 12; f.h = 150;
+    f.x = 6; f.y = 50; f.w = W - 12; f.h = 170;
     ((void(*)(id, SEL, CDRect))objc_msgSend)(tv, S("setFrame:"), f);
 
-    font = ((id(*)(id, SEL, double))objc_msgSend)(CLS("UIFont"), S("systemFontOfSize:"), 9.5);
+    font = ((id(*)(id, SEL, double))objc_msgSend)(CLS("UIFont"), S("systemFontOfSize:"), 10.0);
     if (font) void1(tv, "setFont:", font);
 
     white = ((id(*)(id, SEL, double, double, double, double))objc_msgSend)(
@@ -145,7 +128,6 @@ static void buildOverlay(void) {
     if (white) void1(tv, "setBackgroundColor:", white);
     if (black) void1(tv, "setTextColor:", black);
 
-    /* 触摸硬穿透，不挡游戏任何点击 */
     ((void(*)(id, SEL, int))objc_msgSend)(tv, S("setEditable:"), 0);
     ((void(*)(id, SEL, int))objc_msgSend)(tv, S("setSelectable:"), 0);
     ((void(*)(id, SEL, int))objc_msgSend)(tv, S("setScrollEnabled:"), 0);
@@ -161,100 +143,116 @@ static void refreshOverlay(void) {
     size_t st;
     if (!gTV || !gDirty) return;
     gDirty = 0;
-    st = gBufLen > 1400 ? gBufLen - 1400 : 0;
+    st = gBufLen > 1600 ? gBufLen - 1600 : 0;
     s = ((id(*)(id, SEL, const char *))objc_msgSend)(CLS("NSString"),
         S("stringWithUTF8String:"), gBuf + st);
     if (s) void1(gTV, "setText:", s);
 }
 
 static void scanUD(void) {
-    id d, dict;
-    NSArray *keys;
+    id d, dict, all, hit;
     NSUInteger i, cnt;
 
     d = call0(CLS("NSUserDefaults"), "standardUserDefaults");
     if (!d) return;
+
     dict = call0(d, "dictionaryRepresentation");
     if (!dict) return;
-    keys = [(NSDictionary *)dict allKeys];
-    if (!keys) return;
-    cnt = [keys count];
-    if (cnt > 900) return;
+
+    /* 只按已知关键词直接取，不遍历全部键，避免频繁 objectForKey */
+    hit = call0(d, "objectForKey:");
+    (void)hit;
+
+    all = call0(dict, "allKeys");
+    if (!all) return;
+    cnt = [(NSArray *)all count];
+    if (cnt > 400) return;
 
     for (i = 0; i < cnt; i++) {
-        id k = [keys objectAtIndex:i];
-        const char *ks = CS(k);
-        if (isCL(ks) || susKey(ks)) {
-            L("[UDSET] %s = %s", ks, CS([(NSDictionary *)dict objectForKey:k]));
-        }
+        const char *k = KS([(NSArray *)all objectAtIndex:i]);
+        if (!k) continue;
+        if (!isCL(k) && !ciHas(k, "cheat") && !ciHas(k, "vip")) continue;
+        L("[UDSET] %s = %s", k, VS(call0(dict, "objectForKey:")));
     }
 }
 
-static id (*o_ud_int)(id, SEL, id) = NULL;
-static id (*o_ud_obj)(id, SEL, id) = NULL;
-static BOOL (*o_ud_bool)(id, SEL, id) = NULL;
-static id (*o_dict_obj)(id, SEL, id) = NULL;
-static void (*o_set_obj)(id, SEL, id, id) = NULL;
-static id (*o_json)(id, SEL, id, unsigned long, id *) = NULL;
+/* ---- NSUserDefaults hooks ---- */
+
+static id (*o_ud_int)(id, SEL, id)  = NULL;
+static id (*o_ud_obj)(id, SEL, id)  = NULL;
+static BOOL (*o_ud_b)(id, SEL, id)  = NULL;
 
 static id hook_ud_int(id self, SEL _cmd, id key) {
-    id r = o_ud_int ? o_ud_int(self, _cmd, key) : nil;
-    const char *k = CS(key);
-    if (isCL(k)) {
-        L("[UDi] %s = %s -> 999999", k, CS(r));
-        return [NSNumber numberWithInt:999999];
-    }
-    return r;
+    id r;
+    const char *k = KS(key);
+
+    if (!isCL(k)) return o_ud_int ? o_ud_int(self, _cmd, key) : nil;
+    if (gInHook) return o_ud_int ? o_ud_int(self, _cmd, key) : nil;
+
+    gInHook = 1;
+    r = o_ud_int ? o_ud_int(self, _cmd, key) : nil;
+    L("[UDi] %s = %s -> 999999", k, VS(r));
+    gInHook = 0;
+    return [NSNumber numberWithInt:999999];
 }
 
-static BOOL hook_ud_bool(id self, SEL _cmd, id key) {
-    BOOL r = o_ud_bool ? o_ud_bool(self, _cmd, key) : NO;
-    const char *k = CS(key);
-    if (isCL(k)) {
-        L("[UDb] %s = %d -> YES", k, (int)r);
-        return YES;
-    }
-    return r;
+static BOOL hook_ud_b(id self, SEL _cmd, id key) {
+    BOOL r;
+    const char *k = KS(key);
+
+    if (!isCL(k)) return o_ud_b ? o_ud_b(self, _cmd, key) : NO;
+    if (gInHook) return o_ud_b ? o_ud_b(self, _cmd, key) : NO;
+
+    gInHook = 1;
+    r = o_ud_b ? o_ud_b(self, _cmd, key) : NO;
+    L("[UDb] %s = %d -> YES", k, (int)r);
+    gInHook = 0;
+    return YES;
 }
 
 static id hook_ud_obj(id self, SEL _cmd, id key) {
-    id r = o_ud_obj ? o_ud_obj(self, _cmd, key) : nil;
-    const char *k = CS(key);
-    if (isCL(k)) {
-        L("[UDo] %s = %s -> 999999", k, CS(r));
-        return [NSNumber numberWithInt:999999];
-    }
-    return r;
+    id r;
+    const char *k = KS(key);
+
+    if (!isCL(k)) return o_ud_obj ? o_ud_obj(self, _cmd, key) : nil;
+    if (gInHook) return o_ud_obj ? o_ud_obj(self, _cmd, key) : nil;
+
+    gInHook = 1;
+    r = o_ud_obj ? o_ud_obj(self, _cmd, key) : nil;
+    L("[UDo] %s = %s -> 999999", k, VS(r));
+    gInHook = 0;
+    return [NSNumber numberWithInt:999999];
 }
 
-static id hook_dict_obj(id self, SEL _cmd, id key) {
-    id r = o_dict_obj ? o_dict_obj(self, _cmd, key) : nil;
-    const char *k = CS(key);
-    if (isCL(k)) {
-        L("[DI] %s = %s -> 999999", k, CS(r));
-        return [NSNumber numberWithInt:999999];
-    }
-    return r;
-}
+/* ---- JSON hook：只扫顶层 key，不打印全文 ---- */
 
-static void hook_set_obj(id self, SEL _cmd, id obj, id key) {
-    const char *k = CS(key);
-    if (isCL(k)) L("[DSET] %s = %s", k, CS(obj));
-    if (o_set_obj) o_set_obj(self, _cmd, obj, key);
-}
+static id (*o_json)(id, SEL, id, unsigned long, id *) = NULL;
 
 static id hook_json(id self, SEL _cmd, id data, unsigned long opt, id *err) {
     id r = o_json ? o_json(self, _cmd, data, opt, err) : nil;
-    const char *ds;
-    if (r) {
-        ds = CS(r);
-        if (ds && (ciHas(ds, "cheatlimit") || ciHas(ds, "entitle") || ciHas(ds, "vip"))) {
-            char tmp[700];
-            strncpy(tmp, ds, sizeof(tmp) - 1);
-            tmp[sizeof(tmp) - 1] = 0;
-            L("[JSON] %s", tmp);
+
+    if (!r || gInHook) return r;
+    if (![r isKindOfClass:[NSDictionary class]]) return r;
+
+    gInHook = 1;
+    @try {
+        NSDictionary *d = (NSDictionary *)r;
+        NSArray *keys = [d allKeys];
+        NSUInteger i, cnt = [keys count];
+        int shown = 0;
+        if (cnt < 400) {
+            for (i = 0; i < cnt && shown < 8; i++) {
+                const char *k = KS([keys objectAtIndex:i]);
+                if (!k) continue;
+                if (!ciHas(k, "cheat") && !ciHas(k, "vip") && !ciHas(k, "limit") &&
+                    !ciHas(k, "entitle") && !ciHas(k, "premium")) continue;
+                L("[JSON] %s = %s", k, VS([d objectForKey:[keys objectAtIndex:i]]));
+                shown++;
+            }
         }
+    } @catch (id e) {
     }
+    gInHook = 0;
     return r;
 }
 
@@ -273,44 +271,39 @@ static void hookCls(Class c, const char *sn, IMP imp, IMP *old) {
 }
 
 static void installAll(void) {
-    Class ud  = objc_getClass("NSUserDefaults");
-    Class dic = objc_getClass("NSDictionary");
-    Class mdc = objc_getClass("NSMutableDictionary");
-    Class js  = objc_getClass("NSJSONSerialization");
+    Class ud = objc_getClass("NSUserDefaults");
+    Class js = objc_getClass("NSJSONSerialization");
 
     buildOverlay();
-    L("=== igpremium v3.12 ===");
+    L("=== igpremium v3.13 ===");
 
     if (ud) {
         hookIns(ud, "integerForKey:", (IMP)hook_ud_int, (IMP *)&o_ud_int);
-        hookIns(ud, "boolForKey:", (IMP)hook_ud_bool, (IMP *)&o_ud_bool);
-        hookIns(ud, "objectForKey:", (IMP)hook_ud_obj, (IMP *)&o_ud_obj);
+        hookIns(ud, "boolForKey:",    (IMP)hook_ud_b,   (IMP *)&o_ud_b);
+        hookIns(ud, "objectForKey:",  (IMP)hook_ud_obj, (IMP *)&o_ud_obj);
         L("[hook] UserDefaults ok");
+    } else {
+        L("[hook] UserDefaults MISS");
     }
-    if (dic) {
-        hookIns(dic, "objectForKey:", (IMP)hook_dict_obj, (IMP *)&o_dict_obj);
-        L("[hook] NSDictionary ok");
-    }
-    if (mdc) {
-        hookIns(mdc, "setObject:forKey:", (IMP)hook_set_obj, (IMP *)&o_set_obj);
-        L("[hook] NSMutableDictionary ok");
-    }
+
     if (js) {
         hookCls(js, "JSONObjectWithData:options:error:", (IMP)hook_json, (IMP *)&o_json);
         L("[hook] JSON ok");
+    } else {
+        L("[hook] JSON MISS");
     }
 
     scanUD();
-    L("[ready] now open 4th cheat");
+    L("[ready] point 4th cheat");
 }
 
 static void loopTick(void) {
     gTicks++;
     buildOverlay();
-    scanUD();
+    if (gTicks % 2 == 0) scanUD();
     gDirty = 1;
     refreshOverlay();
-    if (gTicks < 30) {
+    if (gTicks < 40) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             loopTick();
