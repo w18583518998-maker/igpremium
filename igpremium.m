@@ -1,4 +1,4 @@
-// igpremium v3.20  JSON snippet dump (self-contained rect)
+// igpremium v3.21  overlay on keyWindow
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -7,7 +7,7 @@
 #include <strings.h>
 #include <stdio.h>
 
-// ===================== 自带矩形类型（不依赖 CoreGraphics 头） =====================
+// ===================== 自带矩形（不依赖 CoreGraphics） =====================
 typedef struct { double x, y; } ZPoint;
 typedef struct { double width, height; } ZSize;
 typedef struct { ZPoint origin; ZSize size; } ZRect;
@@ -22,8 +22,9 @@ static inline ZRect ZMakeRect(double x, double y, double w, double h) {
 // ===================== 日志缓冲 =====================
 static char   gBuf[6000];
 static size_t gLen = 0;
-static volatile int gDirty = 0;
-static id     gTV = nil;
+static volatile int gDirty = 1;
+static id     gLabel = nil;
+static id     gWin = nil;
 
 static void L(const char *fmt, ...) {
     char tmp[512];
@@ -72,7 +73,6 @@ static int matchNeedle(const char *p, size_t len) {
     return -1;
 }
 
-// ===================== 命中上下文 dump =====================
 static int gJCnt = 0;
 
 static void dumpHit(const char *p, size_t len, int idx) {
@@ -109,7 +109,7 @@ static BOOL noise(const char *k) {
     return NO;
 }
 
-// ===================== Hook: UserDefaults 读 =====================
+// ===================== Hook: UserDefaults =====================
 static id (*orig_obj)(id, SEL, NSString *);
 static id hook_obj(id self, SEL _cmd, NSString *key) {
     id v = orig_obj(self, _cmd, key);
@@ -142,7 +142,7 @@ static BOOL hook_bool(id self, SEL _cmd, NSString *key) {
     return v;
 }
 
-// ===================== Hook: JSON 原始字节 =====================
+// ===================== Hook: JSON =====================
 static id (*orig_json)(id, SEL, NSData *, NSJSONReadingOptions, NSError **);
 static id hook_json(id self, SEL _cmd, NSData *d, NSJSONReadingOptions opt, NSError **err) {
     id r = orig_json(self, _cmd, d, opt, err);
@@ -184,80 +184,107 @@ static void dumpVipKeys(void) {
     if (n == 0) L("[dump] no member key");
 }
 
-// ===================== 浮层 =====================
-static void pushTV(void) {
-    if (!gTV || !gDirty) return;
-    gDirty = 0;
-    NSString *s = [NSString stringWithUTF8String:gBuf];
-    if (!s) return;
-    @try {
-        [gTV performSelectorOnMainThread:@selector(setText:) withObject:s waitUntilDone:NO];
-    } @catch (id e) {}
+// ===================== 取主窗口 =====================
+static id pickWindow(void) {
+    Class appc = NSClassFromString(@"UIApplication");
+    if (!appc) return nil;
+    id app = ((id (*)(id, SEL))objc_msgSend)(appc, @selector(sharedApplication));
+    if (!app) return nil;
+
+    id w = ((id (*)(id, SEL))objc_msgSend)(app, @selector(keyWindow));
+    if (w) return w;
+
+    id wins = ((id (*)(id, SEL))objc_msgSend)(app, @selector(windows));
+    if (wins && [wins respondsToSelector:@selector(count)] && [wins count] > 0) {
+        id f = [wins objectAtIndex:0];
+        if (f) return f;
+    }
+    return nil;
 }
 
-static void makeOverlay(void) {
-    Class wc = NSClassFromString(@"UIWindow");
-    Class vc = NSClassFromString(@"UIViewController");
-    Class vw = NSClassFromString(@"UIView");
+// ===================== 挂浮层：直接挂到 keyWindow 上 =====================
+static void attachOverlay(void) {
+    if (gLabel) return;
+
+    id w = pickWindow();
+    if (!w) return;
+
     Class la = NSClassFromString(@"UILabel");
     Class fo = NSClassFromString(@"UIFont");
     Class co = NSClassFromString(@"UIColor");
-    if (!wc || !vc || !vw || !la) return;
+    if (!la) return;
 
-    ZRect wf = ZMakeRect(0, 70, 360, 240);
-    ZRect lf = ZMakeRect(4, 4, 352, 232);
-
-    id w = ((id (*)(id, SEL, ZRect))objc_msgSend)([wc alloc], @selector(initWithFrame:), wf);
-    if (!w) return;
-    id rt = ((id (*)(id, SEL))objc_msgSend)([vc alloc], @selector(init));
-    ((void (*)(id, SEL, id))objc_msgSend)(w, @selector(setRootViewController:), rt);
-
-    id rv = ((id (*)(id, SEL, ZRect))objc_msgSend)([vw alloc], @selector(initWithFrame:), lf);
-    if (rv) ((void (*)(id, SEL, id))objc_msgSend)(rt, @selector(setView:), rv);
-
-    id lb = ((id (*)(id, SEL, ZRect))objc_msgSend)([la alloc], @selector(initWithFrame:), lf);
+    id lb = ((id (*)(id, SEL))objc_msgSend)([la alloc], @selector(init));
     if (!lb) return;
 
+    ((void (*)(id, SEL, ZRect))objc_msgSend)(lb, @selector(setFrame:), ZMakeRect(8, 74, 344, 246));
+
     if (fo) {
-        id f = ((id (*)(id, SEL, double))objc_msgSend)(fo, @selector(systemFontOfSize:), 9.5);
+        id f = ((id (*)(id, SEL, double))objc_msgSend)(fo, @selector(systemFontOfSize:), 9.0);
         if (f) ((void (*)(id, SEL, id))objc_msgSend)(lb, @selector(setFont:), f);
     }
+
     ((void (*)(id, SEL, long))objc_msgSend)(lb, @selector(setNumberOfLines:), 0);
 
     if (co) {
-        id bc = ((id (*)(id, SEL, double, double))objc_msgSend)(co, @selector(colorWithWhite:alpha:), 0.0, 0.95);
-        if (bc) ((void (*)(id, SEL, id))objc_msgSend)(lb, @selector(setTextColor:), bc);
+        id bg = ((id (*)(id, SEL, double, double))objc_msgSend)(co, @selector(colorWithWhite:alpha:), 1.0, 0.82);
+        if (bg) ((void (*)(id, SEL, id))objc_msgSend)(lb, @selector(setBackgroundColor:), bg);
+        id fg = ((id (*)(id, SEL, double, double))objc_msgSend)(co, @selector(colorWithWhite:alpha:), 0.0, 1.0);
+        if (fg) ((void (*)(id, SEL, id))objc_msgSend)(lb, @selector(setTextColor:), fg);
     }
 
-    ((void (*)(id, SEL, id))objc_msgSend)(rv, @selector(addSubview:), lb);
-    ((void (*)(id, SEL, BOOL))objc_msgSend)(w, @selector(setHidden:), NO);
+    // 触摸穿透，别挡游戏操作
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(lb, @selector(setUserInteractionEnabled:), NO);
 
-    gTV = lb;
-    L("=== igpremium v3.20 ===");
+    // 先塞占位文字，保证第一帧就能看到框
+    NSString *ph = @"=== igpremium v3.21 ===\n[overlay] attached";
+    ((void (*)(id, SEL, id))objc_msgSend)(lb, @selector(setText:), ph);
+
+    ((void (*)(id, SEL, id))objc_msgSend)(w, @selector(addSubview:), lb);
+    if ([w respondsToSelector:@selector(bringSubviewToFront:)])
+        ((void (*)(id, SEL, id))objc_msgSend)(w, @selector(bringSubviewToFront:), lb);
+
+    gWin = w;
+    gLabel = lb;
+
+    // 把缓冲区已有的内容立刻刷上去
+    NSString *s = [NSString stringWithUTF8String:gBuf];
+    if (s) ((void (*)(id, SEL, id))objc_msgSend)(lb, @selector(setText:), s);
+}
+
+static void pushTV(void) {
+    if (!gLabel) return;
+    if (!gDirty) return;
+    gDirty = 0;
+    NSString *s = [NSString stringWithUTF8String:gBuf];
+    if (!s) return;
+    ((void (*)(id, SEL, id))objc_msgSend)(gLabel, @selector(setText:), s);
+    if (gWin && [gWin respondsToSelector:@selector(bringSubviewToFront:)])
+        ((void (*)(id, SEL, id))objc_msgSend)(gWin, @selector(bringSubviewToFront:), gLabel);
 }
 
 // ===================== 安装 =====================
 static void installAll(void) {
-    makeOverlay();
-
     Class ud = NSClassFromString(@"NSUserDefaults");
     if (ud) {
         Method m;
         m = class_getInstanceMethod(ud, @selector(objectForKey:));
-        if (m) { orig_obj = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)hook_obj); L("[hook] objectForKey: ok"); }
+        if (m) { orig_obj = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)hook_obj); }
         m = class_getInstanceMethod(ud, @selector(integerForKey:));
-        if (m) { orig_int = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)hook_int); L("[hook] integerForKey: ok"); }
+        if (m) { orig_int = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)hook_int); }
         m = class_getInstanceMethod(ud, @selector(boolForKey:));
-        if (m) { orig_bool = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)hook_bool); L("[hook] boolForKey: ok"); }
+        if (m) { orig_bool = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)hook_bool); }
     }
 
     Class js = NSClassFromString(@"NSJSONSerialization");
     if (js) {
         Method m = class_getClassMethod(js, @selector(JSONObjectWithData:options:error:));
-        if (m) { orig_json = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)hook_json); L("[hook] JSON ok"); }
+        if (m) { orig_json = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)hook_json); }
     }
 
-    L("[ready] v3.20 snippet dump");
+    L("=== igpremium v3.21 ===");
+    L("[hook] ud + json done");
+
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ dumpVipKeys(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(9 * NSEC_PER_SEC)),
@@ -267,16 +294,18 @@ static void installAll(void) {
 static void heartbeat(void) {
     static int t = 0;
     t++;
+    if (!gLabel) attachOverlay();   // 拿不到窗口就一直重试
     pushTV();
-    if (t < 300) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+    if (t < 400) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ heartbeat(); });
     }
 }
 
 __attribute__((constructor)) static void ctor(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+    L("[ctor] loaded");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ installAll(); });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ heartbeat(); });
 }
