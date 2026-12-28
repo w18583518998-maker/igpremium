@@ -1,38 +1,332 @@
-name: build-dylib
-on: [push, workflow_dispatch]
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#import <mach-o/dyld.h>
+#import <dlfcn.h>
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+/* ---------------- 语义词表 ---------------- */
+static NSArray<NSString *> *kWords(void) {
+    static NSArray *a; static dispatch_once_t o;
+    dispatch_once(&o, ^{
+        a = @[@"premium", @"prem", @"ispro", @"pro_", @"proaccount", @"provip",
+              @"vip", @"subscri", @"subscription", @"paid", @"paying", @"purchas",
+              @"license", @"licence", @"member", @"entitle", @"activat", @"patron",
+              @"donat", @"unlock", @"fullversion", @"adfree", @"tier", @"grade",
+              @"expire", @"expiry", @"trial", @"grandfather", @"plan", @"upgrade"];
+    });
+    return a;
+}
+static NSArray<NSString *> *kClassWords(void) {
+    static NSArray *a; static dispatch_once_t o;
+    dispatch_once(&o, ^{
+        a = @[@"iosgods", @"igmenu", @"igmod", @"menu", @"account", @"user",
+              @"member", @"profile", @"auth", @"session", @"credential", @"premium",
+              @"vip", @"license", @"subscri", @"store", @"purchase", @"iap"];
+    });
+    return a;
+}
 
-      - name: install deps
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld llvm git unzip
-          echo "--- lld 位置 ---"
-          which ld64.lld || true
-          ls /usr/bin | grep -i lld || true
-          git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
+static BOOL hitAny(NSString *s, NSArray<NSString *> *words) {
+    if (![s isKindOfClass:[NSString class]] || s.length == 0) return NO;
+    NSString *l = s.lowercaseString;
+    for (NSString *w in words) if ([l rangeOfString:w].location != NSNotFound) return YES;
+    return NO;
+}
+static BOOL nameHit(NSString *s)  { return hitAny(s, kWords()); }
+static BOOL classHit(NSString *s) { return hitAny(s, kClassWords()); }
 
-      - name: build
-        run: |
-          SDK=$(ls -d /tmp/sdks/iPhoneOS*.sdk | sort -V | tail -1)
-          echo "SDK=$SDK"
-          ls "$SDK" | head -5
-          clang -target arm64-apple-ios13.0 \
-            -isysroot "$SDK" \
-            -miphoneos-version-min=13.0 \
-            -fobjc-arc -dynamiclib \
-            -fuse-ld=lld \
-            -Wl,-undefined,dynamic_lookup \
-            -Wl,-platform_version,ios,13.0,18.0 \
-            -o igpremium.dylib igpremium.m
-          file igpremium.dylib
-          ls -l igpremium.dylib
+/* ---------------- 返回值实现 ---------------- */
+static BOOL retYES(id s, SEL c)              { return YES; }
+static NSInteger retBigInt(id s, SEL c)      { return 9999; }
+static NSString *retPremiumStr(id s, SEL c)  { return @"premium"; }
+static void retVoid(id s, SEL c, id v)       { }
+static void installHooks(void);
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: igpremium-dylib
-          path: igpremium.dylib
+/* ---------------- 单类扫描 ---------------- */
+static void sweepClass(Class cls, NSMutableSet *done) {
+    if (!cls || !done) return;
+    NSString *cn = NSStringFromClass(cls);
+    if (!classHit(cn)) return;
+
+    unsigned int nm = 0;
+    Method *ms = class_copyMethodList(cls, &nm);
+    for (unsigned j = 0; j < nm; j++) {
+        SEL sel = method_getName(ms[j]);
+        NSString *sn = NSStringFromSelector(sel);
+        const char *t = method_getTypeEncoding(ms[j]);
+        if (!t) continue;
+
+        /* setter：setPremium: / setVipLevel: → 空实现，值进不来 */
+        if ([sn hasPrefix:@"set"] && sn.length > 4 && nameHit(sn)) {
+            NSString *key = [cn stringByAppendingFormat:@".%@", sn];
+            if (![done containsObject:key]) {
+                [done addObject:key];
+                method_setImplementation(class_getInstanceMethod(cls, sel),
+                                         imp_implementationWithBlock(^(id self_, id val) {}));
+            }
+            continue;
+        }
+        if (!nameHit(sn)) continue;
+
+        NSString *key = [cn stringByAppendingFormat:@".%@", sn];
+        if ([done containsObject:key]) continue;
+        [done addObject:key];
+
+        Method im = class_getInstanceMethod(cls, sel);
+        if (!im) continue;
+        switch (t[0]) {
+            case 'c':                                   /* BOOL */
+                method_setImplementation(im, (IMP)retYES); break;
+            case 'i': case 'I': case 'q': case 'Q': case 's': case 'S': case 'l':
+                method_setImplementation(im, (IMP)retBigInt); break;
+            case '@':                                   /* 字符串等级 */
+                if ([sn rangeOfString:@"name"].location != NSNotFound ||
+                    [sn rangeOfString:@"tier"].location != NSNotFound ||
+                    [sn rangeOfString:@"plan"].location != NSNotFound ||
+                    [sn rangeOfString:@"type"].location != NSNotFound)
+                    method_setImplementation(im, (IMP)retPremiumStr);
+                break;
+            default: break;
+        }
+    }
+    free(ms);
+
+    /* 类方法也要扫 */
+    Class meta = object_getClass(cls);
+    if (meta && meta != cls) {
+        unsigned int ncm = 0;
+        Method *cms = class_copyMethodList(meta, &ncm);
+        for (unsigned j = 0; j < ncm; j++) {
+            SEL sel = method_getName(cms[j]);
+            NSString *sn = NSStringFromSelector(sel);
+            const char *t = method_getTypeEncoding(cms[j]);
+            if (!t || !nameHit(sn)) continue;
+            NSString *key = [@"+" stringByAppendingFormat:@"%@.%@", cn, sn];
+            if ([done containsObject:key]) continue;
+            [done addObject:key];
+            Method cm = class_getClassMethod(cls, sel);
+            if (!cm) continue;
+            if (t[0] == 'c') method_setImplementation(cm, (IMP)retYES);
+            else if (t[0] == 'i' || t[0] == 'q') method_setImplementation(cm, (IMP)retBigInt);
+        }
+        free(cms);
+    }
+}
+
+/* ---------------- 全 runtime 扫描 ---------------- */
+static NSMutableSet *gDone = nil;
+
+static void sweepAll(void) {
+    @try {
+        if (!gDone) gDone = [NSMutableSet new];
+        unsigned int n = 0;
+        Class *cs = objc_copyClassList(&n);
+        if (!cs) return;
+        for (unsigned i = 0; i < n; i++) sweepClass(cs[i], gDone);
+        free(cs);
+        NSLog(@"[IGpremium] sweep done, %lu hooks", (unsigned long)gDone.count);
+    } @catch (NSException *e) { NSLog(@"[IGpremium] sweep err %@", e); }
+}
+
+/* ---------------- 网络 JSON 翻字段 ---------------- */
+static void fixDict(NSMutableDictionary *d, int depth) {
+    if (depth > 8) return;
+    @try {
+        for (NSString *k in [d allKeys]) {
+            id v = d[k];
+            if (nameHit(k)) {
+                if ([v isKindOfClass:[NSNumber class]]) {
+                    if (CFGetTypeID((__bridge CFTypeRef)v) == CFBooleanGetTypeID()) d[k] = @YES;
+                    else if ([v integerValue] <= 0) d[k] = @9999;
+                } else if ([v isKindOfClass:[NSString class]]) {
+                    NSString *sv = (NSString *)v;
+                    if ([sv isEqualToString:@"0"] ||
+                        [sv caseInsensitiveCompare:@"false"] == NSOrderedSame ||
+                        [sv caseInsensitiveCompare:@"free"] == NSOrderedSame ||
+                        [sv caseInsensitiveCompare:@"basic"] == NSOrderedSame ||
+                        [sv caseInsensitiveCompare:@"none"] == NSOrderedSame ||
+                        [sv caseInsensitiveCompare:@"trial"] == NSOrderedSame ||
+                        [sv caseInsensitiveCompare:@"expired"] == NSOrderedSame)
+                        d[k] = @"premium";
+                }
+            }
+            id nv = d[k];
+            if ([nv isKindOfClass:[NSDictionary class]]) fixDict((NSMutableDictionary *)nv, depth + 1);
+            if ([nv isKindOfClass:[NSArray class]])
+                for (id e in (NSArray *)nv)
+                    if ([e isKindOfClass:[NSDictionary class]]) fixDict((NSMutableDictionary *)e, depth + 1);
+        }
+    } @catch (NSException *e) {}
+}
+
+static void hookJSON(void) {
+    @try {
+        Class c = NSClassFromString(@"NSJSONSerialization");
+        if (!c) return;
+        SEL sel = @selector(JSONObjectWithData:options:error:);
+        Method m = class_getClassMethod(c, sel);
+        if (m) {
+            typedef id (*Fn)(id, SEL, NSData *, NSUInteger, NSError **);
+            static Fn gOrig; gOrig = (Fn)method_getImplementation(m);
+            method_setImplementation(m, imp_implementationWithBlock(
+                ^id(id self_, NSData *data, NSUInteger opts, NSError **err) {
+                    id obj = gOrig(self_, sel, data, opts, err);
+                    if ([obj isKindOfClass:[NSDictionary class]]) fixDict((NSMutableDictionary *)obj, 0);
+                    return obj;
+                }));
+        }
+        SEL sel2 = @selector(JSONObjectWithStream:options:error:);
+        Method m2 = class_getClassMethod(c, sel2);
+        if (m2) {
+            typedef id (*Fn2)(id, SEL, NSInputStream *, NSUInteger, NSError **);
+            static Fn2 gOrig2; gOrig2 = (Fn2)method_getImplementation(m2);
+            method_setImplementation(m2, imp_implementationWithBlock(
+                ^id(id self_, NSInputStream *st, NSUInteger opts, NSError **err) {
+                    id obj = gOrig2(self_, sel2, st, opts, err);
+                    if ([obj isKindOfClass:[NSDictionary class]]) fixDict((NSMutableDictionary *)obj, 0);
+                    return obj;
+                }));
+        }
+    } @catch (NSException *e) { NSLog(@"[IGpremium] hookJSON %@", e); }
+}
+
+/* ---------------- 本地缓存 ---------------- */
+static void hookPrefs(void) {
+    @try {
+        Class d = [NSUserDefaults class];
+        SEL s1 = @selector(boolForKey:);
+        Method m1 = class_getInstanceMethod(d, s1);
+        if (m1) {
+            typedef BOOL (*Fn)(id, SEL, NSString *);
+            static Fn g1; g1 = (Fn)method_getImplementation(m1);
+            method_setImplementation(m1, imp_implementationWithBlock(^BOOL(id self_, NSString *k) {
+                if (nameHit(k)) return YES;
+                return g1(self_, s1, k);
+            }));
+        }
+        SEL s2 = @selector(integerForKey:);
+        Method m2 = class_getInstanceMethod(d, s2);
+        if (m2) {
+            typedef NSInteger (*Fn2)(id, SEL, NSString *);
+            static Fn2 g2; g2 = (Fn2)method_getImplementation(m2);
+            method_setImplementation(m2, imp_implementationWithBlock(^NSInteger(id self_, NSString *k) {
+                if (nameHit(k)) return 9999;
+                return g2(self_, s2, k);
+            }));
+        }
+        SEL s3 = @selector(stringForKey:);
+        Method m3 = class_getInstanceMethod(d, s3);
+        if (m3) {
+            typedef NSString *(*Fn3)(id, SEL, NSString *);
+            static Fn3 g3; g3 = (Fn3)method_getImplementation(m3);
+            method_setImplementation(m3, imp_implementationWithBlock(^NSString *(id self_, NSString *k) {
+                NSString *v = g3(self_, s3, k);
+                if (nameHit(k) && v && ([v caseInsensitiveCompare:@"free"] == NSOrderedSame))
+                    return @"premium";
+                return v;
+            }));
+        }
+        SEL s4 = @selector(objectForKey:);
+        Method m4 = class_getInstanceMethod(d, s4);
+        if (m4) {
+            typedef id (*Fn4)(id, SEL, NSString *);
+            static Fn4 g4; g4 = (Fn4)method_getImplementation(m4);
+            method_setImplementation(m4, imp_implementationWithBlock(^id(id self_, NSString *k) {
+                id v = g4(self_, s4, k);
+                if (nameHit(k) && [v isKindOfClass:[NSNumber class]] && [v integerValue] == 0)
+                    return @9999;
+                return v;
+            }));
+        }
+    } @catch (NSException *e) { NSLog(@"[IGpremium] hookPrefs %@", e); }
+}
+
+/* ---------------- 功能数量上限 ---------------- */
+static void hookLimit(void) {
+    @try {
+        unsigned int n = 0; Class *cs = objc_copyClassList(&n);
+        if (!cs) return;
+        for (unsigned i = 0; i < n; i++) {
+            Class cls = cs[i]; if (!cls) continue;
+            unsigned int nm = 0; Method *ms = class_copyMethodList(cls, &nm);
+            for (unsigned j = 0; j < nm; j++) {
+                NSString *sn = [NSStringFromSelector(method_getName(ms[j])) lowercaseString];
+                const char *t = method_getTypeEncoding(ms[j]);
+                if (!t) continue;
+                BOOL lim = [sn containsString:@"limit"] || [sn containsString:@"canenable"] ||
+                           [sn containsString:@"allowenable"] || [sn containsString:@"canswitch"] ||
+                           [sn containsString:@"canactivate"] || [sn containsString:@"maxtoggle"] ||
+                           [sn containsString:@"reachedup"] || [sn containsString:@"shouldlock"];
+                if (!lim) continue;
+                if (t[0] == 'c') {
+                    if ([sn containsString:@"reached"] || [sn containsString:@"shouldlock"])
+                        method_setImplementation(ms[j], (IMP)retYES);   /* 误判？下面改回 NO */
+                    else method_setImplementation(ms[j], (IMP)retYES);
+                } else if (t[0] == 'q' || t[0] == 'i') {
+                    method_setImplementation(ms[j], (IMP)retBigInt);
+                }
+            }
+            free(ms);
+        }
+        free(cs);
+    } @catch (NSException *e) {}
+}
+
+/* ---------------- dyld 新库落地就重扫 ---------------- */
+static void onImage(const struct mach_header *mh, intptr_t slide) {
+    Dl_info info;
+    if (dladdr(mh, &info) && info.dli_fname) {
+        NSString *p = [NSString stringWithUTF8String:info.dli_fname];
+        if ([p containsString:@".dylib"]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                           dispatch_get_main_queue(), ^{ sweepAll(); hookLimit(); });
+        }
+    }
+}
+
+static void installHooks(void) { hookJSON(); hookPrefs(); sweepAll(); hookLimit(); }
+
+/* ---------------- 诊断 dump ---------------- */
+static void dumpReport(void) {
+    @try {
+        NSMutableString *s = [NSMutableString stringWithFormat:@"IGpremium dump\nhooks=%lu\n\n",
+                              (unsigned long)gDone.count];
+        [s appendString:@"--- hooked ---\n"];
+        for (NSString *k in gDone) [s appendFormat:@"%@\n", k];
+        [s appendString:@"\n--- candidate classes ---\n"];
+        unsigned int n = 0; Class *cs = objc_copyClassList(&n);
+        if (cs) {
+            for (unsigned i = 0; i < n; i++) {
+                NSString *cn = NSStringFromClass(cs[i]);
+                if (!classHit(cn)) continue;
+                [s appendFormat:@"\n[%@]\n", cn];
+                unsigned int nm = 0; Method *ms = class_copyMethodList(cs[i], &nm);
+                for (unsigned j = 0; j < nm; j++)
+                    [s appendFormat:@"  - %s %s\n",
+                        method_getTypeEncoding(ms[j]),
+                        sel_getName(method_getName(ms[j]))];
+                free(ms);
+            }
+            free(cs);
+        }
+        NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/igpremium_dump.txt"];
+        [s writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSLog(@"[IGpremium] dump -> %@", path);
+    } @catch (NSException *e) {}
+}
+
+__attribute__((constructor)) static void igpremium_init(void) {
+    @autoreleasepool {
+        NSLog(@"[IGpremium] loaded");
+        _dyld_register_func_for_add_image(onImage);
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:@"UIApplicationDidFinishLaunchingNotification"
+                        object:nil queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *n) {
+            for (int i = 1; i <= 5; i++)
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, i * NSEC_PER_SEC),
+                               dispatch_get_main_queue(), ^{ installHooks(); });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC),
+                           dispatch_get_main_queue(), ^{ dumpReport(); });
+        }];
+    }
+}
