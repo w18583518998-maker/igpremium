@@ -12,6 +12,7 @@ static size_t gLen = 0;
 static id gTV = nil;
 static volatile int gDirty = 1;
 static volatile int gIn = 0;
+static volatile int gSawCL = 0;
 
 static SEL S(const char *n) { return sel_registerName(n); }
 static id  CLS(const char *n) { return (id)objc_getClass(n); }
@@ -160,17 +161,11 @@ static void heartbeat(void) {
     });
 }
 
-/* ---------- NSUserDefaults ---------- */
+/* ---------- NSUserDefaults 读（保持不变） ---------- */
 
 static id (*o_obj)(id, SEL, id) = NULL;
 static NSInteger (*o_int)(id, SEL, id) = NULL;
 static BOOL (*o_bool)(id, SEL, id) = NULL;
-static id (*o_arr)(id, SEL, id) = NULL;
-static id (*o_sarr)(id, SEL, id) = NULL;
-static id (*o_dict)(id, SEL, id) = NULL;
-static void (*o_setObj)(id, SEL, id, id) = NULL;
-static void (*o_setInt)(id, SEL, NSInteger, id) = NULL;
-static void (*o_setBool)(id, SEL, BOOL, id) = NULL;
 
 static void logKey(const char *tag, const char *k, const char *v) {
     if (!k || gIn) return;
@@ -214,55 +209,93 @@ static BOOL h_bool(id self, SEL _cmd, id key) {
     return r;
 }
 
-static id h_arr(id self, SEL _cmd, id key) {
-    id r = o_arr ? o_arr(self, _cmd, key) : nil;
-    logKey("[Ra]", KS(key), VS(r));
-    return r;
-}
+/* ---------- JSON：原始字节预筛，命中才解析并改值 ---------- */
 
-static id h_sarr(id self, SEL _cmd, id key) {
-    id r = o_sarr ? o_sarr(self, _cmd, key) : nil;
-    logKey("[Rs]", KS(key), VS(r));
-    return r;
-}
+static id (*o_json)(id, SEL, id, unsigned long, id *) = NULL;
 
-static id h_dict(id self, SEL _cmd, id key) {
-    id r = o_dict ? o_dict(self, _cmd, key) : nil;
-    logKey("[Rd]", KS(key), VS(r));
-    return r;
-}
+static id h_json(id self, SEL _cmd, id data, unsigned long opt, id *err) {
+    const void *bytes = NULL;
+    size_t blen = 0;
+    int hit = 0;
+    id r;
 
-static void h_setObj(id self, SEL _cmd, id obj, id key) {
-    const char *k = KS(key);
-    if (!gIn) {
-        gIn = 1;
-        if (isCL(k)) L("[CL-W] %s = %s", k ? k : "?", VS(obj));
-        else logKey("[W]", k, VS(obj));
-        gIn = 0;
+    if (data && [data isKindOfClass:[NSData class]]) {
+        bytes = [(NSData *)data bytes];
+        blen = [(NSData *)data length];
+        if (bytes && blen > 20 && blen < 4000000) {
+            /* 先按原样扫一遍字节，绝大多数请求不含关键词，直接跳过 */
+            char needle[] = "cheatlimit";
+            size_t nl = sizeof(needle) - 1;
+            size_t i;
+            for (i = 0; i + nl <= blen; i++) {
+                if (strncasecmp((const char *)bytes + i, needle, nl) == 0) { hit = 1; break; }
+            }
+        }
     }
-    if (o_setObj) o_setObj(self, _cmd, obj, key);
-}
 
-static void h_setInt(id self, SEL _cmd, NSInteger v, id key) {
-    const char *k = KS(key);
-    if (!gIn) {
-        gIn = 1;
-        if (isCL(k)) L("[CL-W] %s = %ld", k ? k : "?", (long)v);
-        else logKey("[Wi]", k, [[NSString stringWithFormat:@"%ld", (long)v] UTF8String]);
-        gIn = 0;
-    }
-    if (o_setInt) o_setInt(self, _cmd, v, key);
-}
+    r = o_json ? o_json(self, _cmd, data, opt, err) : nil;
 
-static void h_setBool(id self, SEL _cmd, BOOL v, id key) {
-    const char *k = KS(key);
-    if (!gIn) {
-        gIn = 1;
-        if (isCL(k)) L("[CL-W] %s = %d", k ? k : "?", (int)v);
-        else logKey("[Wb]", k, v ? "1" : "0");
-        gIn = 0;
+    if (!hit || !r) return r;
+    if (gIn) return r;
+
+    gIn = 1;
+    gSawCL = 1;
+    L("[JSON] <<< found cheatlimit in payload >>>");
+
+    @try {
+        if ([r isKindOfClass:[NSDictionary class]] || [r isKindOfClass:[NSArray class]]) {
+            /* 深拷贝成可变结构再逐层改值 */
+            NSData *j = [NSJSONSerialization dataWithJSONObject:r options:0 error:NULL];
+            if (j) {
+                id m = [NSJSONSerialization JSONObjectWithData:j
+                                                       options:NSJSONReadingMutableContainers
+                                                         error:NULL];
+                if (m) {
+                    NSMutableArray *stack = [NSMutableArray array];
+                    [stack addObject:m];
+                    int changed = 0;
+                    while ([stack count] > 0) {
+                        id cur = [stack lastObject];
+                        [stack removeLastObject];
+                        if ([cur isKindOfClass:[NSMutableDictionary class]]) {
+                            NSMutableDictionary *d = (NSMutableDictionary *)cur;
+                            for (id k in [d allKeys]) {
+                                id v = [d objectForKey:k];
+                                const char *ks = KS(k);
+                                if (isCL(ks) || ciHas(ks, "maxcheat") ||
+                                    ciHas(ks, "cheatcount") || ciHas(ks, "cheatnum")) {
+                                    L("[JSON] %s : %s -> 999999", ks, VS(v));
+                                    [d setObject:[NSNumber numberWithInt:999999] forKey:k];
+                                    changed++;
+                                } else if ([v isKindOfClass:[NSMutableDictionary class]] ||
+                                           [v isKindOfClass:[NSMutableArray class]]) {
+                                    [stack addObject:v];
+                                }
+                            }
+                        } else if ([cur isKindOfClass:[NSMutableArray class]]) {
+                            NSMutableArray *a = (NSMutableArray *)cur;
+                            NSUInteger i, n = [a count];
+                            for (i = 0; i < n; i++) {
+                                id v = [a objectAtIndex:i];
+                                if ([v isKindOfClass:[NSMutableDictionary class]] ||
+                                    [v isKindOfClass:[NSMutableArray class]]) {
+                                    [stack addObject:v];
+                                }
+                            }
+                        }
+                    }
+                    if (changed) {
+                        r = m;
+                        L("[JSON] rewrote %d field(s)", changed);
+                    }
+                }
+            }
+        }
+    } @catch (id e) {
+        L("[JSON] rewrite failed");
     }
-    if (o_setBool) o_setBool(self, _cmd, v, key);
+    gIn = 0;
+    return r;
 }
 
 static void hookIns(Class c, const char *sn, IMP imp, IMP *old) {
@@ -277,28 +310,37 @@ static void hookIns(Class c, const char *sn, IMP imp, IMP *old) {
     }
 }
 
+static void hookCls(Class c, const char *sn, IMP imp, IMP *old) {
+    Method m;
+    if (!c || !sn) return;
+    m = class_getClassMethod(c, S(sn));
+    if (m) {
+        *old = method_setImplementation(m, imp);
+        L("[hook] %s ok", sn);
+    } else {
+        L("[hook] %s MISS", sn);
+    }
+}
+
 static void installAll(void) {
-    Class ud;
+    Class ud, js;
 
     buildOverlay();
-    L("=== igpremium v3.15 ===");
+    L("=== igpremium v3.16 ===");
 
     ud = objc_getClass("NSUserDefaults");
     if (ud) {
-        hookIns(ud, "objectForKey:",        (IMP)h_obj,     (IMP *)&o_obj);
-        hookIns(ud, "integerForKey:",       (IMP)h_int,     (IMP *)&o_int);
-        hookIns(ud, "boolForKey:",          (IMP)h_bool,    (IMP *)&o_bool);
-        hookIns(ud, "arrayForKey:",         (IMP)h_arr,     (IMP *)&o_arr);
-        hookIns(ud, "stringArrayForKey:",   (IMP)h_sarr,    (IMP *)&o_sarr);
-        hookIns(ud, "dictionaryForKey:",    (IMP)h_dict,    (IMP *)&o_dict);
-        hookIns(ud, "setObject:forKey:",    (IMP)h_setObj,  (IMP *)&o_setObj);
-        hookIns(ud, "setInteger:forKey:",   (IMP)h_setInt,  (IMP *)&o_setInt);
-        hookIns(ud, "setBool:forKey:",      (IMP)h_setBool, (IMP *)&o_setBool);
-    } else {
-        L("[hook] NSUserDefaults MISS");
+        hookIns(ud, "objectForKey:",  (IMP)h_obj,  (IMP *)&o_obj);
+        hookIns(ud, "integerForKey:", (IMP)h_int,  (IMP *)&o_int);
+        hookIns(ud, "boolForKey:",    (IMP)h_bool, (IMP *)&o_bool);
     }
 
-    L("[ready] toggle a cheat now");
+    js = objc_getClass("NSJSONSerialization");
+    if (js) {
+        hookCls(js, "JSONObjectWithData:options:error:", (IMP)h_json, (IMP *)&o_json);
+    }
+
+    L("[ready] go tap 4th cheat");
     showText();
 }
 
