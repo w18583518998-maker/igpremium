@@ -38,7 +38,6 @@ static int ciHas(const char *h, const char *n) {
 
 static int isCL(const char *s) { return s && ciHas(s, "cheatlimit"); }
 
-/* 会员相关词 */
 static int isVipWord(const char *s) {
     if (!s) return 0;
     if (ciHas(s, "vip")) return 1;
@@ -47,11 +46,8 @@ static int isVipWord(const char *s) {
     if (ciHas(s, "premium")) return 1;
     if (ciHas(s, "entitle")) return 1;
     if (ciHas(s, "subscri")) return 1;
-    if (ciHas(s, "plan")) return 1;
     if (ciHas(s, "grant")) return 1;
-    if (ciHas(s, "pro")) return 1;
     if (isCL(s)) return 1;
-    if (ciHas(s, "cheat")) return 1;
     return 0;
 }
 
@@ -83,10 +79,10 @@ static const char *VS(id v) {
         return [[(NSNumber *)v stringValue] UTF8String];
     if ([v isKindOfClass:[NSString class]]) {
         const char *s = [(NSString *)v UTF8String];
-        if (s && strlen(s) > 60) {
-            static char tb[80];
-            strncpy(tb, s, 60);
-            tb[60] = 0;
+        if (s && strlen(s) > 50) {
+            static char tb[64];
+            strncpy(tb, s, 50);
+            tb[50] = 0;
             return tb;
         }
         return s;
@@ -101,7 +97,7 @@ static const char *VS(id v) {
 }
 
 static void L(const char *fmt, ...) {
-    char tmp[500];
+    char tmp[420];
     va_list ap;
     size_t n, keep;
 
@@ -146,7 +142,7 @@ static void buildOverlay(void) {
     tv = call0(tv, "init");
     if (!tv) return;
 
-    f.x = 6; f.y = 50; f.w = W - 12; f.h = 240;
+    f.x = 6; f.y = 50; f.w = W - 12; f.h = 230;
     ((void(*)(id, SEL, CDRect))objc_msgSend)(tv, S("setFrame:"), f);
 
     font = ((id(*)(id, SEL, double))objc_msgSend)(CLS("UIFont"), S("systemFontOfSize:"), 9.5);
@@ -155,7 +151,7 @@ static void buildOverlay(void) {
     white = ((id(*)(id, SEL, double, double, double, double))objc_msgSend)(
         CLS("UIColor"), S("colorWithRed:green:blue:alpha:"), 1.0, 1.0, 1.0, 1.0);
     black = ((id(*)(id, SEL, double, double, double, double))objc_msgSend)(
-        CLS("UIColor"), S("colorWithRed:0:green:blue:alpha:"), 0.0, 0.0, 0.0, 1.0);
+        CLS("UIColor"), S("colorWithRed:green:blue:alpha:"), 0.0, 0.0, 0.0, 1.0);
     if (white) void1(tv, "setBackgroundColor:", white);
     if (black) void1(tv, "setTextColor:", black);
 
@@ -163,7 +159,7 @@ static void buildOverlay(void) {
     ((void(*)(id, SEL, int))objc_msgSend)(tv, S("setSelectable:"), 0);
     ((void(*)(id, SEL, int))objc_msgSend)(tv, S("setScrollEnabled:"), 0);
     ((void(*)(id, SEL, int))objc_msgSend)(tv, S("setUserInteractionEnabled:"), 0);
-    ((void(*)(id, SEL, double))objc_msgSend)(tv, S("setAlpha:"), 0.72);
+    ((void(*)(id, SEL, double))objc_msgSend)(tv, S("setAlpha:"), 0.75);
 
     void1([(NSArray *)wins objectAtIndex:0], "addSubview:", tv);
     gTV = tv;
@@ -187,50 +183,35 @@ static void heartbeat(void) {
     });
 }
 
-/* ---------- UserDefaults 读：命中会员词就强推成会员 ---------- */
+/* ---- UserDefaults 只读观察 ---- */
 
 static id (*o_obj)(id, SEL, id) = NULL;
 static NSInteger (*o_int)(id, SEL, id) = NULL;
 static BOOL (*o_bool)(id, SEL, id) = NULL;
 
+static void note(const char *tag, const char *k, const char *v) {
+    if (!k || gIn) return;
+    if (strlen(k) > 45) return;
+    if (noise(k)) return;
+    if (!isVipWord(k) && !ciHas(k, "cheat")) return;
+    gIn = 1;
+    L("%s %s = %s", tag, k, v ? v : "(?)");
+    gIn = 0;
+}
+
 static id h_obj(id self, SEL _cmd, id key) {
     id r = o_obj ? o_obj(self, _cmd, key) : nil;
-    const char *k = KS(key);
-    if (!k || gIn) return r;
-
-    if (isCL(k)) {
-        L("[UD] %s = %s -> 999999", k, VS(r));
-        return [NSNumber numberWithInt:999999];
-    }
-    if (isVipWord(k) && !noise(k)) {
-        L("[UD] %s = %s", k, VS(r));
-        if ([r isKindOfClass:[NSNumber class]]) {
-            if (![(NSNumber *)r boolValue]) return [NSNumber numberWithBool:YES];
-        } else if ([r isKindOfClass:[NSString class]]) {
-            NSString *s = (NSString *)r;
-            if ([[s lowercaseString] isEqualToString:@"false"] ||
-                [s isEqualToString:@"0"] || [s length] == 0) {
-                return @"true";
-            }
-        } else if (!r) {
-            return [NSNumber numberWithBool:YES];
-        }
-    }
+    note("[R]", KS(key), VS(r));
     return r;
 }
 
 static NSInteger h_int(id self, SEL _cmd, id key) {
     NSInteger r = o_int ? o_int(self, _cmd, key) : 0;
     const char *k = KS(key);
-    if (!k || gIn) return r;
-
-    if (isCL(k)) {
-        L("[UD] %s = %ld -> 999999", k, (long)r);
-        return 999999;
-    }
-    if (isVipWord(k) && !noise(k)) {
-        L("[UDi] %s = %ld", k, (long)r);
-        if (r <= 0) return 1;
+    if (k && !gIn && !noise(k) && (isVipWord(k) || ciHas(k, "cheat")) && strlen(k) < 45) {
+        gIn = 1;
+        L("[Ri] %s = %ld", k, (long)r);
+        gIn = 0;
     }
     return r;
 }
@@ -238,27 +219,22 @@ static NSInteger h_int(id self, SEL _cmd, id key) {
 static BOOL h_bool(id self, SEL _cmd, id key) {
     BOOL r = o_bool ? o_bool(self, _cmd, key) : NO;
     const char *k = KS(key);
-    if (!k || gIn) return r;
-
-    if (isCL(k)) {
-        L("[UD] %s = %d -> YES", k, (int)r);
-        return YES;
-    }
-    if (isVipWord(k) && !noise(k)) {
-        L("[UDb] %s = %d -> YES", k, (int)r);
-        return YES;
+    if (k && !gIn && !noise(k) && (isVipWord(k) || ciHas(k, "cheat")) && strlen(k) < 45) {
+        gIn = 1;
+        L("[Rb] %s = %d", k, (int)r);
+        gIn = 0;
     }
     return r;
 }
 
-/* ---------- JSON：预筛 + 打印 + 强改 ---------- */
+/* ---- JSON 只读观察：原始字节预筛，命中才解析打印，绝不改值 ---- */
 
 static id (*o_json)(id, SEL, id, unsigned long, id *) = NULL;
 
 static const char *kNeedle[] = {
     "cheatlimit", "maxcheat", "cheatcount",
-    "isvip", "vip", "tier", "member", "premium",
-    "entitle", "subscri", "plan", "grant", NULL
+    "isvip", "\"vip\"", "tier", "member", "premium",
+    "entitle", "subscri", "grant", NULL
 };
 
 static int byteHit(const void *b, size_t n) {
@@ -290,89 +266,39 @@ static id h_json(id self, SEL _cmd, id data, unsigned long opt, id *err) {
     if (![r isKindOfClass:[NSDictionary class]] && ![r isKindOfClass:[NSArray class]]) return r;
 
     gIn = 1;
-
     @try {
-        NSData *j = [NSJSONSerialization dataWithJSONObject:r options:0 error:NULL];
-        if (j) {
-            id m = [NSJSONSerialization JSONObjectWithData:j
-                                                  options:NSJSONReadingMutableContainers
-                                                    error:NULL];
-            if (m) {
-                int changed = 0;
-                int shown = 0;
-                NSMutableArray *stack = [NSMutableArray arrayWithObject:m];
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:r];
+        int shown = 0;
+        while ([stack count] > 0 && shown < 14) {
+            id cur = [stack lastObject];
+            [stack removeLastObject];
 
-                while ([stack count] > 0 && shown < 14) {
-                    id cur = [stack lastObject];
-                    [stack removeLastObject];
-
-                    if ([cur isKindOfClass:[NSMutableDictionary class]]) {
-                        NSMutableDictionary *d = (NSMutableDictionary *)cur;
-                        NSArray *ks = [[d allKeys] copy];
-                        for (id k in ks) {
-                            id v = [d objectForKey:k];
-                            const char *kss = KS(k);
-                            if (!kss) continue;
-
-                            if (isVipWord(kss) && !noise(kss)) {
-                                L("[J] %s = %s", kss, VS(v));
-                                shown++;
-
-                                if (isCL(kss)) {
-                                    [d setObject:[NSNumber numberWithInt:999999] forKey:k];
-                                    changed++;
-                                } else if ([v isKindOfClass:[NSNumber class]]) {
-                                    const char *t = [(NSNumber *)v objCType];
-                                    if (t && (t[0] == 'c' || t[0] == 'B')) {
-                                        if (![(NSNumber *)v boolValue]) {
-                                            [d setObject:[NSNumber numberWithBool:YES] forKey:k];
-                                            changed++;
-                                        }
-                                    } else if ([(NSNumber *)v integerValue] == 0) {
-                                        [d setObject:[NSNumber numberWithInt:1] forKey:k];
-                                        changed++;
-                                    }
-                                } else if ([v isKindOfClass:[NSString class]]) {
-                                    NSString *sv = (NSString *)v;
-                                    if ([[sv lowercaseString] isEqualToString:@"false"] ||
-                                        [sv isEqualToString:@"0"]) {
-                                        [d setObject:@"true" forKey:k];
-                                        changed++;
-                                    } else if ([sv length] == 0) {
-                                        [d setObject:@"vip" forKey:k];
-                                        changed++;
-                                    }
-                                }
-                            } else if ([v isKindOfClass:[NSMutableDictionary class]] ||
-                                       [v isKindOfClass:[NSMutableArray class]]) {
-                                [stack addObject:v];
-                            }
-                        }
-                    } else if ([cur isKindOfClass:[NSMutableArray class]]) {
-                        for (id v in (NSMutableArray *)cur) {
-                            if ([v isKindOfClass:[NSMutableDictionary class]] ||
-                                [v isKindOfClass:[NSMutableArray class]]) {
-                                [stack addObject:v];
-                            }
-                        }
-                    }
+            if ([cur isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *d = (NSDictionary *)cur;
+                for (id k in [d allKeys]) {
+                    if (shown >= 14) break;
+                    const char *ks = KS(k);
+                    if (!ks || noise(ks)) continue;
+                    if (!isVipWord(ks) && !ciHas(ks, "cheat")) continue;
+                    L("[J] %s = %s", ks, VS([d objectForKey:k]));
+                    shown++;
                 }
-
-                if (changed) {
-                    r = m;
-                    L("[J] rewrote %d -> member", changed);
+            }
+            for (id v in ([cur isKindOfClass:[NSArray class]] ? (NSArray *)cur : @[])) {
+                if ([v isKindOfClass:[NSDictionary class]] || [v isKindOfClass:[NSArray class]]) {
+                    [stack addObject:v];
                 }
             }
         }
+        if (shown == 0) L("[J] payload hit, no key matched");
     } @catch (id e) {
-        L("[J] err");
+        L("[J] scan err");
     }
-
     gIn = 0;
     return r;
 }
 
-/* ---------- 启动后一次性 dump 会员相关键 ---------- */
+/* ---- 启动后 dump 一次 UserDefaults 里的会员相关键 ---- */
 
 static void dumpVipKeys(void) {
     id d;
@@ -382,23 +308,24 @@ static void dumpVipKeys(void) {
     int shown = 0;
 
     d = call0(CLS("NSUserDefaults"), "standardUserDefaults");
-    if (!d) return;
+    if (!d) { L("[dump] no defaults"); return; }
+
     dict = call0(d, "dictionaryRepresentation");
-    if (![dict isKindOfClass:[NSDictionary class]]) return;
+    if (![dict isKindOfClass:[NSDictionary class]]) { L("[dump] no dict"); return; }
 
     keys = [dict allKeys];
     n = [keys count];
-    L("[dump] total keys=%lu", (unsigned long)n);
+    L("[dump] keys=%lu", (unsigned long)n);
 
     for (i = 0; i < n && shown < 12; i++) {
         const char *k = KS([keys objectAtIndex:i]);
-        if (!k || strlen(k) > 50) continue;
-        if (noise(k)) continue;
+        if (!k || strlen(k) > 45 || noise(k)) continue;
         if (!isVipWord(k)) continue;
         L("[K] %s = %s", k, VS([dict objectForKey:[keys objectAtIndex:i]]));
         shown++;
     }
-    if (shown == 0) L("[dump] no member key found");
+    if (shown == 0) L("[dump] no member key");
+    gDirty = 1;
 }
 
 static void hookIns(Class c, const char *sn, IMP imp, IMP *old) {
@@ -429,7 +356,7 @@ static void installAll(void) {
     Class ud, js;
 
     buildOverlay();
-    L("=== igpremium v3.17 ===");
+    L("=== igpremium v3.18 ===");
 
     ud = objc_getClass("NSUserDefaults");
     if (ud) {
@@ -443,9 +370,17 @@ static void installAll(void) {
         hookCls(js, "JSONObjectWithData:options:error:", (IMP)h_json, (IMP *)&o_json);
     }
 
-    dumpVipKeys();
-    L("[ready] go tap 4th cheat");
+    L("[ready] read-only, no forcing");
     showText();
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        dumpVipKeys();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            dumpVipKeys();
+        });
+    });
 }
 
 __attribute__((constructor))
