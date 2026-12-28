@@ -1,6 +1,5 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
-#import <UIKit/UIKit.h>
 
 static NSArray<NSString *> *kWords(void) {
     static NSArray *a; static dispatch_once_t o;
