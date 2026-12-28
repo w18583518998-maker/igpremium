@@ -2,185 +2,232 @@
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <dlfcn.h>
-#import <unistd.h>
-#import <signal.h>
-#import <stdarg.h>
 #import <string.h>
-#import <stdlib.h>
-#import <fcntl.h>
-#import <sys/stat.h>
-#import <dispatch/dispatch.h>
+#import <stdarg.h>
 
-#define LOG_MAX_BYTES   (6 * 1024 * 1024)
-#define UDEF_MAX_LINES  3000
-#define WIDE_MAX_METHODS 60
+#define LOG_FILE [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/igpremium_dump.txt"]
+#define LOG_MAX  8388608ULL
+#define BIGVAL   999999
 
-static int gFd = -1;
-static NSString *gLogPath = nil;
-static NSString *gAppPath = nil;
-static BOOL gSwept = NO;
-
-static void logOpen(void) {
-    @autoreleasepool {
-        NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-        if (dirs.count == 0) return;
-        NSString *dir = dirs[0];
-        gLogPath = [dir stringByAppendingPathComponent:@"igpremium_dump.txt"];
-        struct stat st;
-        if (stat(gLogPath.UTF8String, &st) == 0 && st.st_size > LOG_MAX_BYTES) {
-            unlink(gLogPath.UTF8String);
-        }
-        gFd = open(gLogPath.UTF8String, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    }
-}
+static NSLock *gLock = nil;
+static BOOL    gGone = NO;
 
 static void L(NSString *fmt, ...) {
-    if (gFd < 0) return;
+    if (gGone) return;
+    va_list ap; va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    [gLock lock];
     @autoreleasepool {
-        va_list ap;
-        va_start(ap, fmt);
-        NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
-        va_end(ap);
-        if (!s) return;
-        NSString *line = [s stringByAppendingString:@"\n"];
-        NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
-        if (d && d.length) {
-            const char *p = (const char *)d.bytes;
-            size_t left = d.length;
-            while (left > 0) {
-                ssize_t n = write(gFd, p, left);
-                if (n <= 0) break;
-                p += n;
-                left -= (size_t)n;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:LOG_FILE])
+            [fm createFileAtPath:LOG_FILE contents:[NSData data] attributes:nil];
+        NSDictionary *at = [fm attributesOfItemAtPath:LOG_FILE error:nil];
+        if ([[at objectForKey:NSFileSize] unsignedLongLongValue] > LOG_MAX) { gGone = YES; [gLock unlock]; return; }
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:LOG_FILE];
+        [fh seekToEndOfFile];
+        [fh writeData:[s dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
+    }
+    [gLock unlock];
+}
+
+static void swz(Class c, SEL s, IMP n, IMP *o) {
+    if (!c || !s) return;
+    Method m = class_getInstanceMethod(c, s);
+    if (!m) return;
+    if (o && !*o) *o = method_getImplementation(m);
+    method_setImplementation(m, n);
+}
+
+/* 便宜的键名过滤：先看 cstring，命中才做字符串操作 */
+static BOOL susKey(id k) {
+    if (![k isKindOfClass:[NSString class]]) return NO;
+    NSUInteger len = [(NSString *)k length];
+    if (len < 4 || len > 72) return NO;
+    const char *c = [(NSString *)k UTF8String];
+    if (!c) return NO;
+    if (strncasecmp(c, "cheat", 5) == 0)  return YES;
+    if (strncasecmp(c, "vip", 3) == 0)    return YES;
+    if (strncasecmp(c, "entitle", 7) == 0) return YES;
+    if (strcasestr(c, "limit"))    return YES;
+    if (strcasestr(c, "premium"))  return YES;
+    if (strcasestr(c, "unlock"))   return YES;
+    if (strcasestr(c, "subscri"))  return YES;
+    if (strcasestr(c, "purchase")) return YES;
+    return NO;
+}
+
+static BOOL isCheatLimitKey(id k) {
+    if (![k isKindOfClass:[NSString class]]) return NO;
+    return [[(NSString *)k lowercaseString] rangeOfString:@"cheatlimit"].location != NSNotFound;
+}
+
+/* ================= UserDefaults ================= */
+static IMP gOUDInt = NULL, gOUDBool = NULL, gOUDObj = NULL, gOUDSet = NULL, gOUDDict = NULL;
+
+static long myUDInt(id self, SEL _cmd, NSString *k) {
+    long v = ((long(*)(id, SEL, NSString *))gOUDInt)(self, _cmd, k);
+    if (susKey(k)) L(@"[UD-int]  %@ = %ld\n", k, v);
+    if (isCheatLimitKey(k)) { L(@"[UD-int]  FORCE %@ %ld -> %d\n", k, v, BIGVAL); return BIGVAL; }
+    return v;
+}
+
+static BOOL myUDBool(id self, SEL _cmd, NSString *k) {
+    BOOL v = ((BOOL(*)(id, SEL, NSString *))gOUDBool)(self, _cmd, k);
+    if (susKey(k)) L(@"[UD-bool] %@ = %d\n", k, (int)v);
+    return v;
+}
+
+static id myUDObj(id self, SEL _cmd, NSString *k) {
+    id v = ((id(*)(id, SEL, NSString *))gOUDObj)(self, _cmd, k);
+    if (susKey(k)) L(@"[UD-obj]  %@ = %@\n", k, v);
+    if (isCheatLimitKey(k) && [v isKindOfClass:[NSNumber class]]) {
+        L(@"[UD-obj]  FORCE %@ -> %d\n", k, BIGVAL);
+        return [NSNumber numberWithInt:BIGVAL];
+    }
+    return v;
+}
+
+static void myUDSet(id self, SEL _cmd, id v, NSString *k) {
+    if (susKey(k)) L(@"[UD-set]  %@ = %@\n", k, v);
+    ((void(*)(id, SEL, id, NSString *))gOUDSet)(self, _cmd, v, k);
+}
+
+static NSDictionary *myUDDict(id self, SEL _cmd) {
+    NSDictionary *d = ((NSDictionary *(*)(id, SEL))gOUDDict)(self, _cmd);
+    @try {
+        L(@"[UD-DUMP] %lu keys\n", (unsigned long)d.count);
+        for (id k in d) { if (susKey(k)) L(@"   %@ = %@\n", k, [d objectForKey:k]); }
+    } @catch (NSException *e) {}
+    return d;
+}
+
+/* ================= NSDictionary ================= */
+static IMP gDObj = NULL, gDSet = NULL;
+
+static id myDObj(id self, SEL _cmd, id k) {
+    id v = ((id(*)(id, SEL, id))gDObj)(self, _cmd, k);
+    if (susKey(k)) {
+        L(@"[DICT] %s[%@] = %@\n", class_getName([self class]), k, v);
+        if (isCheatLimitKey(k) && [v isKindOfClass:[NSNumber class]]) {
+            L(@"[DICT] FORCE %@ -> %d\n", k, BIGVAL);
+            return [NSNumber numberWithInt:BIGVAL];
+        }
+    }
+    return v;
+}
+
+static void myDSet(id self, SEL _cmd, id v, id k) {
+    if (susKey(k)) L(@"[DICT-SET] %s[%@] = %@\n", class_getName([self class]), k, v);
+    ((void(*)(id, SEL, id, id))gDSet)(self, _cmd, v, k);
+}
+
+/* ================= JSON ================= */
+static IMP gJData = NULL, gJObj = NULL;
+
+static NSData *myJData(id self, SEL _cmd, id obj, NSInteger opt, NSError **err) {
+    NSData *d = ((NSData *(*)(id, SEL, id, NSInteger, NSError **))gJData)(self, _cmd, obj, opt, err);
+    @try {
+        if (d.length < 200000) {
+            NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+            if (s && ([s rangeOfString:@"cheat" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                      [s rangeOfString:@"vip" options:NSCaseInsensitiveSearch].location != NSNotFound))
+                L(@"[JSON-OUT] %@\n", [s substringToIndex:MIN(s.length, 700)]);
+        }
+    } @catch (NSException *e) {}
+    return d;
+}
+
+static id myJObj(id self, SEL _cmd, NSData *data, NSInteger opt, NSError **err) {
+    @try {
+        if (data.length < 200000) {
+            const char *p = (const char *)data.bytes;
+            size_t n = data.length;
+            BOOL hit = NO;
+            if (memmem(p, n, "cheat", 5)) hit = YES;
+            if (!hit && memmem(p, n, "Cheat", 5)) hit = YES;
+            if (!hit && memmem(p, n, "vip", 3)) hit = YES;
+            if (!hit && memmem(p, n, "ViP", 3)) hit = YES;
+            if (hit) {
+                NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                if (!s) s = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+                if (s) L(@"[JSON-IN] %@\n", [s substringToIndex:MIN(s.length, 700)]);
             }
         }
-    }
+    } @catch (NSException *e) {}
+    return ((id(*)(id, SEL, NSData *, NSInteger, NSError **))gJObj)(self, _cmd, data, opt, err);
 }
 
-static void onSignal(int sig) {
-    char buf[96];
-    int n = snprintf(buf, sizeof(buf), "\n=== SIGNAL %d ===\n", sig);
-    if (gFd >= 0 && n > 0) write(gFd, buf, (size_t)n);
-    signal(sig, SIG_DFL);
-    raise(sig);
-}
+/* ================= 文件读取 ================= */
+static IMP gDFile = NULL;
 
-static void onException(NSException *e) {
-    L(@"=== UNCAUGHT EXCEPTION name=%@ ===", e.name);
-    L(@"=== reason=%@ ===", e.reason);
-    NSArray *cs = [e callStackSymbols];
-    for (NSString *s in cs) L(@"  %@", s);
-}
-
-static void installHandlers(void) {
-    NSSetUncaughtExceptionHandler(&onException);
-    signal(SIGSEGV, onSignal);
-    signal(SIGABRT, onSignal);
-    signal(SIGBUS, onSignal);
-    signal(SIGILL, onSignal);
-    signal(SIGFPE, onSignal);
-}
-
-static BOOL classInApp(Class c) {
-    if (!c || !gAppPath) return NO;
-    const char *img = class_getImageName(c);
-    if (!img) return NO;
-    NSString *p = [NSString stringWithUTF8String:img];
-    if (!p) return NO;
-    return [p hasPrefix:gAppPath];
-}
-
-static void dumpUDefaults(void) {
-    @autoreleasepool {
-        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-        NSDictionary *rep = [ud dictionaryRepresentation];
-        L(@"[udef] count=%lu", (unsigned long)rep.count);
-        int n = 0;
-        for (NSString *k in rep) {
-            if (n++ >= UDEF_MAX_LINES) { L(@"[udef] ...truncated"); break; }
-            id v = rep[k];
-            L(@"[udef] %@ = %@", k, v);
+static id myDFile(id self, SEL _cmd, NSString *p) {
+    @try {
+        if ([p isKindOfClass:[NSString class]]) {
+            NSString *low = [p lowercaseString];
+            if ([low rangeOfString:@"vip"].location != NSNotFound ||
+                [low rangeOfString:@"authent"].location != NSNotFound ||
+                [low rangeOfString:@"entitle"].location != NSNotFound ||
+                [low rangeOfString:@"igg"].location != NSNotFound ||
+                [low rangeOfString:@"cheat"].location != NSNotFound ||
+                [low rangeOfString:@"iosgods"].location != NSNotFound)
+                L(@"[FILE] %@\n", p);
         }
-    }
+    } @catch (NSException *e) {}
+    return ((id(*)(id, SEL, NSString *))gDFile)(self, _cmd, p);
 }
 
-static void dumpPrefsFiles(void) {
-    @autoreleasepool {
-        NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES);
-        if (dirs.count == 0) return;
-        NSString *pref = [dirs[0] stringByAppendingPathComponent:@"Preferences"];
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSArray *items = [fm contentsOfDirectoryAtPath:pref error:nil];
-        L(@"[prefsfile] dir=%@ count=%lu", pref, (unsigned long)items.count);
-        for (NSString *it in items) L(@"[prefsfile] %@", it);
+/* ================= 安装 ================= */
+static void installAll(void) {
+    Class ud = [NSUserDefaults class];
+    swz(ud, @selector(integerForKey:), (IMP)myUDInt,  &gOUDInt);
+    swz(ud, @selector(boolForKey:),    (IMP)myUDBool, &gOUDBool);
+    swz(ud, @selector(objectForKey:),  (IMP)myUDObj,  &gOUDObj);
+    swz(ud, @selector(setObject:forKey:), (IMP)myUDSet, &gOUDSet);
+    swz(ud, @selector(dictionaryRepresentation), (IMP)myUDDict, &gOUDDict);
+
+    NSArray *dcls = @[@"NSDictionary", @"NSMutableDictionary", @"__NSDictionaryI",
+                      @"__NSDictionaryM", @"__NSCFDictionary", @"__NSDictionary0"];
+    for (NSString *n in dcls) {
+        Class c = NSClassFromString(n);
+        if (!c) continue;
+        swz(c, @selector(objectForKey:), (IMP)myDObj, &gDObj);
+        swz(c, @selector(setObject:forKey:), (IMP)myDSet, &gDSet);
     }
+
+    Class js = NSClassFromString(@"NSJSONSerialization");
+    if (js) {
+        swz(object_getClass(js), @selector(dataWithJSONObject:options:error:), (IMP)myJData, &gJData);
+        swz(object_getClass(js), @selector(JSONObjectWithData:options:error:), (IMP)myJObj, &gJObj);
+    }
+
+    swz([NSData class], @selector(dataWithContentsOfFile:), (IMP)myDFile, &gDFile);
+    L(@"[hook] installed\n");
 }
 
-static void wideDumpClass(Class c) {
-    @autoreleasepool {
-        const char *cn = class_getName(c);
-        if (!cn) return;
-        NSString *name = [NSString stringWithUTF8String:cn];
-        if (!name) return;
-        if ([name hasPrefix:@"NS"] || [name hasPrefix:@"UI"] || [name hasPrefix:@"CA"] ||
-            [name hasPrefix:@"CF"] || [name hasPrefix:@"CG"] || [name hasPrefix:@"OS_"] ||
-            [name hasPrefix:@"Swift."] || [name hasPrefix:@"__NS"]) return;
-        unsigned int mc = 0;
-        Method *ms = class_copyMethodList(c, &mc);
-        L(@"[wide] class %@ methods=%u", name, mc);
-        for (unsigned int i = 0; i < mc && i < WIDE_MAX_METHODS; i++) {
-            L(@"[wide]   - %s", sel_getName(method_getName(ms[i])));
-        }
-        if (mc > WIDE_MAX_METHODS) L(@"[wide]   ... +%u more", mc - WIDE_MAX_METHODS);
-        if (ms) free(ms);
-    }
-}
-
-static void sweepAll(void) {
-    if (gSwept) return;
-    gSwept = YES;
-    int count = objc_getClassList(NULL, 0);
-    L(@"[wide] runtime classes=%d", count);
-    if (count <= 0 || count > 80000) return;
-    Class *classes = (Class *)malloc(sizeof(Class) * (size_t)count);
-    if (!classes) return;
-    count = objc_getClassList(classes, count);
-    int hit = 0;
-    for (int i = 0; i < count; i++) {
-        Class c = classes[i];
-        if (!classInApp(c)) continue;
-        wideDumpClass(c);
-        hit++;
-    }
-    L(@"[wide] app classes=%d", hit);
-    free(classes);
-}
-
-static void onImage(const struct mach_header *mh, intptr_t slide) {
-    @autoreleasepool {
-        Dl_info info;
-        if (dladdr((void *)mh, &info) && info.dli_fname) {
-            NSString *p = [NSString stringWithUTF8String:info.dli_fname];
-            if (p && gAppPath && [p hasPrefix:gAppPath]) L(@"[img] %@", p);
-        }
-    }
-}
-
-__attribute__((constructor)) static void igp_init(void) {
-    @autoreleasepool {
-        logOpen();
-        L(@"=== igpremium v3.4 start ===");
-        gAppPath = [[NSBundle mainBundle] bundlePath];
-        L(@"[env] app=%@", gAppPath);
-        installHandlers();
-        _dyld_register_func_for_add_image(onImage);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            L(@"[env] sweep begin");
-            dumpUDefaults();
-            dumpPrefsFiles();
-            sweepAll();
-            L(@"[env] sweep done");
+__attribute__((constructor))
+static void init_dylib(void) {
+    gLock = [[NSLock alloc] init];
+    L(@"\n\n===== igpremium v3.7 start %@ =====\n", [NSDate date]);
+    installAll();
+    for (int i = 1; i <= 8; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((4.0 * i) * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(0, 0), ^{
+            @autoreleasepool {
+                [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
+                if (i == 2 || i == 5) {
+                    L(@"--- listing prefs dirs ---\n");
+                    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES);
+                    for (NSString *d in dirs) {
+                        NSFileManager *fm = [NSFileManager defaultManager];
+                        NSArray *files = [fm contentsOfDirectoryAtPath:[d stringByAppendingPathComponent:@"Preferences"] error:nil];
+                        for (NSString *f in files) L(@"   pref: %@\n", f);
+                    }
+                }
+            }
         });
     }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(34.0 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(0, 0), ^{ L(@"===== v3.7 idle =====\n"); });
 }
