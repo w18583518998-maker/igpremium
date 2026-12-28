@@ -1,0 +1,22 @@
+name: build-dylib
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: build
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang -arch arm64 -arch arm64e -isysroot "$SDK" -miphoneos-version-min=13.0 \
+            -fobjc-arc -dynamiclib \
+            -framework Foundation -framework UIKit \
+            -o igpremium.dylib igpremium.m
+          codesign -f -s - igpremium.dylib || true
+          file igpremium.dylib
+          ls -l igpremium.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: igpremium-dylib
+          path: igpremium.dylib
