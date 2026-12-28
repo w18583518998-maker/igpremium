@@ -1,4 +1,4 @@
-// igpremium.m -- v3.25  MIRROR + KEYDIFF
+// igpremium.m -- v3.26  MIRROR only, crash-hardened
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -11,72 +11,53 @@ static ZRect ZMakeRect(double x, double y, double w, double h) {
     ZRect r; r.x = x; r.y = y; r.w = w; r.h = h; return r;
 }
 
-#define MLB 2600
-#define NLB 1000
+#define MLB 2400
 static char gMBuf[MLB];
 static int  gMLen;
-static char gNBuf[NLB];
-static int  gNLen;
-static char gOut[3500];
+static char gOut[3000];
 
 static volatile int gMir;
-static volatile int gVerb;
-static volatile int gMLogN;
+static volatile int gDbg;
 
-static id gUD;
 static id gLab;
-
-static void roll(char *b, int *len, int cap) {
-    if (*len > cap - 400) {
-        int cut = cap / 2;
-        memmove(b, b + cut, (size_t)(*len - cut));
-        *len -= cut;
-    }
-}
+static __thread int tBusy;
 
 static void mLog(const char *fmt, ...) {
-    roll(gMBuf, &gMLen, MLB);
+    if (gMLen > MLB - 400) {
+        int cut = MLB / 2;
+        memmove(gMBuf, gMBuf + cut, (size_t)(gMLen - cut));
+        gMLen -= cut;
+    }
     va_list ap; va_start(ap, fmt);
     int n = vsnprintf(gMBuf + gMLen, (size_t)(MLB - gMLen - 1), fmt, ap);
     va_end(ap);
     if (n > 0) gMLen += n;
 }
 
-static void nLog(const char *fmt, ...) {
-    if (!gVerb) return;
-    roll(gNBuf, &gNLen, NLB);
-    va_list ap; va_start(ap, fmt);
-    int n = vsnprintf(gNBuf + gNLen, (size_t)(NLB - gNLen - 1), fmt, ap);
-    va_end(ap);
-    if (n > 0) gNLen += n;
+static int isSw(const char *k) {
+    if (!k) return 0;
+    return (strstr(k, "switch") != NULL || strstr(k, "Switch") != NULL);
 }
 
 /* ---------------- mirror ---------------- */
-#define MK_MAX 120
-static char mKey[MK_MAX][52];
-static int  mVal[MK_MAX];
+#define MK_MAX 140
+static char mKey[MK_MAX][48];
+static signed char mVal[MK_MAX];   /* -1 = 未初始化 */
 static int  mN;
 
 static int mFind(const char *k) {
-    if (!k) return -1;
     for (int i = 0; i < mN; i++) if (strcmp(mKey[i], k) == 0) return i;
     return -1;
 }
 
 static void mSet(const char *k, int v) {
-    if (!k) return;
     int i = mFind(k);
-    if (i >= 0) { mVal[i] = v; return; }
-    if (mN >= MK_MAX) { mLog("[M] table full %s\n", k); return; }
-    strncpy(mKey[mN], k, 51);
-    mKey[mN][51] = 0;
-    mVal[mN] = v;
+    if (i >= 0) { mVal[i] = (signed char)v; return; }
+    if (mN >= MK_MAX) return;
+    strncpy(mKey[mN], k, 47);
+    mKey[mN][47] = 0;
+    mVal[mN] = (signed char)v;
     mN++;
-}
-
-static int isSw(const char *k) {
-    if (!k) return 0;
-    return (strstr(k, "switch") != NULL || strstr(k, "Switch") != NULL);
 }
 
 /* ---------------- hooks ---------------- */
@@ -89,127 +70,134 @@ static void      (*oSetO)(id, SEL, id, id);
 static void      (*oRem)(id, SEL, id);
 
 static BOOL zBool(id self, SEL _cmd, id key) {
-    if (!gUD) gUD = self;
     if (!oBool) return NO;
-    if (gMir && key && [key isKindOfClass:[NSString class]]) {
-        const char *k = [key UTF8String];
-        if (k && isSw(k)) {
-            int i = mFind(k);
-            if (i >= 0) {
-                if (gMLogN < 30) { mLog("[M] R %s = %d\n", k, mVal[i]); gMLogN++; }
-                return mVal[i] ? YES : NO;
+    @try {
+        if (gMir && key && [key isKindOfClass:[NSString class]]) {
+            const char *k = [key UTF8String];
+            if (k && isSw(k)) {
+                int i = mFind(k);
+                if (i < 0 || mVal[i] < 0) {
+                    mSet(k, oBool(self, _cmd, key) ? 1 : 0);
+                    i = mFind(k);
+                }
+                if (i >= 0) return mVal[i] ? YES : NO;
             }
         }
-    }
-    BOOL r = oBool(self, _cmd, key);
-    return r;
+    } @catch (NSException *e) {}
+    return oBool(self, _cmd, key);
 }
 
 static NSInteger zInt(id self, SEL _cmd, id key) {
-    if (!gUD) gUD = self;
     if (!oInt) return 0;
-    if (gMir && key && [key isKindOfClass:[NSString class]]) {
-        const char *k = [key UTF8String];
-        if (k && isSw(k)) {
-            int i = mFind(k);
-            if (i >= 0) {
-                if (gMLogN < 30) { mLog("[M] Ri %s = %d\n", k, mVal[i]); gMLogN++; }
-                return mVal[i];
+    @try {
+        if (gMir && key && [key isKindOfClass:[NSString class]]) {
+            const char *k = [key UTF8String];
+            if (k && isSw(k)) {
+                int i = mFind(k);
+                if (i < 0 || mVal[i] < 0) {
+                    mSet(k, (int)oInt(self, _cmd, key));
+                    i = mFind(k);
+                }
+                if (i >= 0) return (NSInteger)mVal[i];
             }
         }
-    }
+    } @catch (NSException *e) {}
     return oInt(self, _cmd, key);
 }
 
 static id zObj(id self, SEL _cmd, id key) {
-    if (!gUD) gUD = self;
     if (!oObj) return nil;
-    if (gMir && key && [key isKindOfClass:[NSString class]]) {
-        const char *k = [key UTF8String];
-        if (k && isSw(k)) {
-            int i = mFind(k);
-            if (i >= 0) {
-                if (gMLogN < 30) { mLog("[M] Ro %s = %d\n", k, mVal[i]); gMLogN++; }
-                return [NSNumber numberWithBool:(mVal[i] ? YES : NO)];
+    @try {
+        if (gMir && key && [key isKindOfClass:[NSString class]]) {
+            const char *k = [key UTF8String];
+            if (k && isSw(k)) {
+                int i = mFind(k);
+                if (i < 0 || mVal[i] < 0) {
+                    id old = oObj(self, _cmd, key);
+                    int b = (old && [old respondsToSelector:@selector(boolValue)]) ? ([old boolValue] ? 1 : 0) : 0;
+                    mSet(k, b);
+                    return old;          /* 第一次原样返回原对象，不改类型 */
+                }
+                if (i >= 0) return [NSNumber numberWithBool:(mVal[i] ? YES : NO)];
             }
         }
-    }
+    } @catch (NSException *e) {}
     return oObj(self, _cmd, key);
 }
 
 static void zSetB(id self, SEL _cmd, BOOL v, id key) {
-    if (!gUD) gUD = self;
     if (!oSetB) return;
-    if (key && [key isKindOfClass:[NSString class]]) {
-        const char *k = [key UTF8String];
-        if (k && isSw(k)) {
-            mSet(k, v ? 1 : 0);
-            oSetB(self, _cmd, NO, key);          /* 磁盘永远留 0，计数硬不起来 */
-            if (gMir) mLog("[Wm] %s -> mir %d / disk 0\n", k, v ? 1 : 0);
-            return;
+    if (tBusy) { oSetB(self, _cmd, v, key); return; }
+    @try {
+        if (key && [key isKindOfClass:[NSString class]]) {
+            const char *k = [key UTF8String];
+            if (k && isSw(k)) {
+                mSet(k, v ? 1 : 0);
+                tBusy = 1;
+                oSetB(self, _cmd, NO, key);     /* 磁盘恒 0 */
+                tBusy = 0;
+                return;
+            }
         }
-        if (gVerb) nLog("[Wb] %s = %d\n", k, v ? 1 : 0);
-    }
+    } @catch (NSException *e) { tBusy = 0; }
     oSetB(self, _cmd, v, key);
 }
 
 static void zSetI(id self, SEL _cmd, NSInteger v, id key) {
-    if (!gUD) gUD = self;
     if (!oSetI) return;
-    if (key && [key isKindOfClass:[NSString class]]) {
-        const char *k = [key UTF8String];
-        if (k && isSw(k)) {
-            mSet(k, (int)v);
-            oSetI(self, _cmd, 0, key);
-            if (gMir) mLog("[Wm] %s -> mir %ld / disk 0\n", k, (long)v);
-            return;
+    if (tBusy) { oSetI(self, _cmd, v, key); return; }
+    @try {
+        if (key && [key isKindOfClass:[NSString class]]) {
+            const char *k = [key UTF8String];
+            if (k && isSw(k)) {
+                mSet(k, (int)v);
+                tBusy = 1;
+                oSetI(self, _cmd, 0, key);
+                tBusy = 0;
+                return;
+            }
         }
-        if (gVerb) nLog("[Wi] %s = %ld\n", k, (long)v);
-    }
+    } @catch (NSException *e) { tBusy = 0; }
     oSetI(self, _cmd, v, key);
 }
 
 static void zSetO(id self, SEL _cmd, id v, id key) {
-    if (!gUD) gUD = self;
     if (!oSetO) return;
-    if (key && [key isKindOfClass:[NSString class]]) {
-        const char *k = [key UTF8String];
-        if (k && isSw(k)) {
-            int b = 0;
-            if (v && [v isKindOfClass:[NSNumber class]]) b = [v boolValue] ? 1 : 0;
-            mSet(k, b);
-            oSetO(self, _cmd, [NSNumber numberWithBool:NO], key);
-            if (gMir) mLog("[Wm] %s -> mir %d / disk 0\n", k, b);
-            return;
-        }
-        if (gVerb) {
-            const char *ds = "";
-            if (v && [v respondsToSelector:@selector(description)]) {
-                const char *t = [[v description] UTF8String];
-                if (t) ds = t;
+    if (tBusy) { oSetO(self, _cmd, v, key); return; }
+    @try {
+        if (key && [key isKindOfClass:[NSString class]]) {
+            const char *k = [key UTF8String];
+            if (k && isSw(k)) {
+                int b = 0;
+                if (v && [v respondsToSelector:@selector(boolValue)]) b = [v boolValue] ? 1 : 0;
+                mSet(k, b);
+                id z = nil;
+                if ([v isKindOfClass:[NSString class]])      z = @"0";
+                else if ([v isKindOfClass:[NSNumber class]])  z = [NSNumber numberWithBool:NO];
+                if (!z) z = [NSNumber numberWithBool:NO];
+                tBusy = 1;
+                oSetO(self, _cmd, z, key);      /* 保持原类型，只把值压成 0 */
+                tBusy = 0;
+                return;
             }
-            nLog("[Wo] %s = %s\n", k, ds);
         }
-    }
+    } @catch (NSException *e) { tBusy = 0; }
     oSetO(self, _cmd, v, key);
 }
 
 static void zRem(id self, SEL _cmd, id key) {
-    if (!gUD) gUD = self;
     if (oRem) oRem(self, _cmd, key);
-    if (key && [key isKindOfClass:[NSString class]]) {
-        const char *k = [key UTF8String];
-        if (k && isSw(k)) {
-            int i = mFind(k);
-            if (i >= 0) mVal[i] = 0;
-            mLog("[Wm] %s removed -> mir 0\n", k);
+    @try {
+        if (key && [key isKindOfClass:[NSString class]]) {
+            const char *k = [key UTF8String];
+            if (k && isSw(k)) { int i = mFind(k); if (i >= 0) mVal[i] = 0; }
         }
-    }
+    } @catch (NSException *e) {}
 }
 
 static void installHooks(void) {
     Class c = objc_getClass("NSUserDefaults");
-    if (!c) { mLog("[H] NO NSUserDefaults\n"); return; }
+    if (!c) return;
     Method m;
     m = class_getInstanceMethod(c, sel_registerName("boolForKey:"));
     if (m) { oBool = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)zBool); }
@@ -225,92 +213,70 @@ static void installHooks(void) {
     if (m) { oSetO = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)zSetO); }
     m = class_getInstanceMethod(c, sel_registerName("removeObjectForKey:"));
     if (m) { oRem = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)zRem); }
-    mLog("[H] hooks ok b=%d i=%d o=%d\n", oBool != 0, oInt != 0, oObj != 0);
 }
 
-/* ---------------- key diff ---------------- */
-typedef struct { char k[44]; char v[44]; } KV;
-static KV  sBase[420];
-static int sBaseN;
-static int sBaseOK;
+/* ---------------- key watch (只记键名，绝不取值) ---------------- */
+#define SK_MAX 160
+static char sKey[SK_MAX][40];
+static int  sN;
 
-static int isNoise(const char *k) {
-    if (!k) return 1;
-    if (strstr(k, "switch")) return 1;
-    if (strstr(k, "Switch")) return 1;
-    if (strstr(k, "gamestoty")) return 1;
-    if (strstr(k, "DisableControlSymbolAnimations")) return 1;
-    if (strstr(k, "MTGCacheLastDownloadSuccessTime")) return 1;
+static int sHas(const char *k) {
+    for (int i = 0; i < sN; i++) if (strcmp(sKey[i], k) == 0) return 1;
     return 0;
 }
 
-static void snapBase(void) {
-    if (sBaseOK) return;
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    if (!ud) return;
-    NSDictionary *d = [ud dictionaryRepresentation];
-    if (!d) return;
-    sBaseN = 0;
-    for (NSString *k in d) {
-        if (sBaseN >= 420) break;
-        if (![k isKindOfClass:[NSString class]]) continue;
-        const char *ks = [k UTF8String];
-        if (!ks || strlen(ks) >= 44) continue;
-        id v = [d objectForKey:k];
-        const char *vs = "(nil)";
-        if (v) {
-            NSString *ds = [v description];
-            if (ds) { const char *t = [ds UTF8String]; if (t) vs = t; }
+static int isNoise(const char *k) {
+    if (!k) return 1;
+    if (isSw(k)) return 1;
+    if (strstr(k, "gamestoty")) return 1;
+    if (strstr(k, "DisableControlSymbolAnimations")) return 1;
+    if (strstr(k, "MTGCache")) return 1;
+    return 0;
+}
+
+static void seedKeys(void) {
+    @try {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        NSDictionary *d = [ud dictionaryRepresentation];
+        if (!d) return;
+        for (NSString *k in d) {
+            if (![k isKindOfClass:[NSString class]]) continue;
+            const char *ks = [k UTF8String];
+            if (!ks || strlen(ks) >= 39) continue;
+            if (sN >= SK_MAX) break;
+            strncpy(sKey[sN], ks, 39);
+            sKey[sN][39] = 0;
+            sN++;
         }
-        strncpy(sBase[sBaseN].k, ks, 43);
-        sBase[sBaseN].k[43] = 0;
-        strncpy(sBase[sBaseN].v, vs, 43);
-        sBase[sBaseN].v[43] = 0;
-        sBaseN++;
-    }
-    sBaseOK = 1;
-    mLog("[S] base keys=%d\n", sBaseN);
+        mLog("[S] seed keys=%d\n", sN);
+    } @catch (NSException *e) { mLog("[S] seed fail\n"); }
 }
 
 static void diffNow(int tag) {
-    if (!sBaseOK) return;
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    if (!ud) return;
-    NSDictionary *d = [ud dictionaryRepresentation];
-    if (!d) return;
-    int shown = 0;
-    int total = 0;
-    for (NSString *k in d) {
-        total++;
-        if (shown > 40) break;
-        if (![k isKindOfClass:[NSString class]]) continue;
-        const char *ks = [k UTF8String];
-        if (!ks || strlen(ks) >= 44) continue;
-        if (isNoise(ks)) continue;
-        id v = [d objectForKey:k];
-        const char *vs = "(nil)";
-        if (v) {
-            NSString *ds = [v description];
-            if (ds) { const char *t = [ds UTF8String]; if (t) vs = t; }
+    @try {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        NSDictionary *d = [ud dictionaryRepresentation];
+        if (!d) return;
+        int added = 0;
+        for (NSString *k in d) {
+            if (![k isKindOfClass:[NSString class]]) continue;
+            const char *ks = [k UTF8String];
+            if (!ks || strlen(ks) >= 39) continue;
+            if (isNoise(ks)) continue;
+            if (sHas(ks)) continue;
+            if (sN < SK_MAX) {
+                strncpy(sKey[sN], ks, 39);
+                sKey[sN][39] = 0;
+                sN++;
+            }
+            if (added < 14) { mLog("[D%d+] %s\n", tag, ks); added++; }
         }
-        int bi = -1;
-        for (int i = 0; i < sBaseN; i++) {
-            if (strcmp(sBase[i].k, ks) == 0) { bi = i; break; }
-        }
-        if (bi < 0) {
-            mLog("[D%d +] %s = %s\n", tag, ks, vs);
-            shown++;
-        } else if (strcmp(sBase[bi].v, vs) != 0) {
-            mLog("[D%d ~] %s : %s -> %s\n", tag, ks, sBase[bi].v, vs);
-            shown++;
-        }
-    }
-    mLog("[D%d] total=%d shown=%d\n", tag, total, shown);
+        mLog("[D%d] add=%d n=%d\n", tag, added, sN);
+    } @catch (NSException *e) {}
 }
 
 /* ---------------- overlay ---------------- */
 static id cls(const char *n) { return (id)objc_getClass(n); }
-
 typedef id (*FInitFrame)(id, SEL, ZRect);
 
 static id pickWin(void) {
@@ -327,60 +293,47 @@ static id pickWin(void) {
 
 static void attachOverlay(void) {
     if (gLab) return;
-    id w = pickWin();
-    if (!w) return;
-    id lab = ((id(*)(id, SEL))objc_msgSend)(cls("UILabel"), sel_registerName("alloc"));
-    if (!lab) return;
-    ZRect r = ZMakeRect(6, 58, 350, 330);
-    lab = ((FInitFrame)objc_msgSend)(lab, sel_registerName("initWithFrame:"), r);
-    if (!lab) return;
-
-    id col = ((id(*)(id, SEL, double, double, double, double))objc_msgSend)(
-        cls("UIColor"), sel_registerName("colorWithRed:green:blue:alpha:"), 1.0, 1.0, 1.0, 0.80);
-    ((void(*)(id, SEL, id))objc_msgSend)(lab, sel_registerName("setBackgroundColor:"), col);
-
-    id blk = ((id(*)(id, SEL))objc_msgSend)(cls("UIColor"), sel_registerName("blackColor"));
-    ((void(*)(id, SEL, id))objc_msgSend)(lab, sel_registerName("setTextColor:"), blk);
-
-    id fnt = ((id(*)(id, SEL, double))objc_msgSend)(cls("UIFont"), sel_registerName("systemFontOfSize:"), 8.5);
-    ((void(*)(id, SEL, id))objc_msgSend)(lab, sel_registerName("setFont:"), fnt);
-
-    ((void(*)(id, SEL, NSInteger))objc_msgSend)(lab, sel_registerName("setNumberOfLines:"), (NSInteger)0);
-    ((void(*)(id, SEL, BOOL))objc_msgSend)(lab, sel_registerName("setUserInteractionEnabled:"), NO);
-
-    ((void(*)(id, SEL, id))objc_msgSend)(w, sel_registerName("addSubview:"), lab);
-    gLab = lab;
-    mLog("[O] overlay attached\n");
-}
-
-static void buildOut(void) {
-    int n = 0;
-    n = snprintf(gOut, sizeof(gOut), "v3.25 MIR+DIFF  mir=%d verb=%d\n", gMir, gVerb);
-    if (gMLen > 0 && n < (int)sizeof(gOut) - 32) {
-        int room = (int)sizeof(gOut) - n - 2;
-        int take = gMLen < room ? gMLen : room;
-        memcpy(gOut + n, gMBuf, (size_t)take);
-        n += take;
-    }
-    if (gNLen > 0 && n < (int)sizeof(gOut) - 340) {
-        n += snprintf(gOut + n, sizeof(gOut) - n, "\n-- noise --\n");
-        int room = (int)sizeof(gOut) - n - 2;
-        int take = gNLen < room ? gNLen : room;
-        memcpy(gOut + n, gNBuf, (size_t)take);
-        n += take;
-    }
-    gOut[n] = 0;
+    @try {
+        id w = pickWin();
+        if (!w) return;
+        id lab = ((id(*)(id, SEL))objc_msgSend)(cls("UILabel"), sel_registerName("alloc"));
+        if (!lab) return;
+        ZRect r = ZMakeRect(6, 58, 350, 320);
+        lab = ((FInitFrame)objc_msgSend)(lab, sel_registerName("initWithFrame:"), r);
+        if (!lab) return;
+        id col = ((id(*)(id, SEL, double, double, double, double))objc_msgSend)(
+            cls("UIColor"), sel_registerName("colorWithRed:green:blue:alpha:"), 1.0, 1.0, 1.0, 0.80);
+        ((void(*)(id, SEL, id))objc_msgSend)(lab, sel_registerName("setBackgroundColor:"), col);
+        id blk = ((id(*)(id, SEL))objc_msgSend)(cls("UIColor"), sel_registerName("blackColor"));
+        ((void(*)(id, SEL, id))objc_msgSend)(lab, sel_registerName("setTextColor:"), blk);
+        id fnt = ((id(*)(id, SEL, double))objc_msgSend)(cls("UIFont"), sel_registerName("systemFontOfSize:"), 8.5);
+        ((void(*)(id, SEL, id))objc_msgSend)(lab, sel_registerName("setFont:"), fnt);
+        ((void(*)(id, SEL, NSInteger))objc_msgSend)(lab, sel_registerName("setNumberOfLines:"), (NSInteger)0);
+        ((void(*)(id, SEL, BOOL))objc_msgSend)(lab, sel_registerName("setUserInteractionEnabled:"), NO);
+        ((void(*)(id, SEL, id))objc_msgSend)(w, sel_registerName("addSubview:"), lab);
+        gLab = lab;
+        mLog("[O] overlay ok\n");
+    } @catch (NSException *e) { mLog("[O] fail\n"); }
 }
 
 static void beat(void) {
     @autoreleasepool {
-        buildOut();
-        if (!gLab) attachOverlay();
-        if (gLab) {
-            NSString *s = [NSString stringWithUTF8String:gOut];
-            if (s) ((void(*)(id, SEL, id))objc_msgSend)(gLab, sel_registerName("setText:"), s);
-        }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)),
+        @try {
+            int n = snprintf(gOut, sizeof(gOut), "v3.26 mir=%d sw=%d\n", gMir, mN);
+            if (gMLen > 0 && n < (int)sizeof(gOut) - 8) {
+                int room = (int)sizeof(gOut) - n - 2;
+                int take = gMLen < room ? gMLen : room;
+                memcpy(gOut + n, gMBuf, (size_t)take);
+                n += take;
+                gOut[n] = 0;
+            }
+            if (!gLab) attachOverlay();
+            if (gLab) {
+                NSString *s = [NSString stringWithUTF8String:gOut];
+                if (s) ((void(*)(id, SEL, id))objc_msgSend)(gLab, sel_registerName("setText:"), s);
+            }
+        } @catch (NSException *e) {}
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ beat(); });
     }
 }
@@ -389,7 +342,7 @@ static void diffTick(int tag, int left) {
     @autoreleasepool {
         diffNow(tag);
         if (left > 1) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ diffTick(tag + 1, left - 1); });
         }
     }
@@ -397,41 +350,20 @@ static void diffTick(int tag, int left) {
 
 /* ---------------- boot ---------------- */
 __attribute__((constructor)) static void zBoot(void) {
-    mLog("v3.25 boot\n");
-    installHooks();
+    @try {
+        installHooks();
+        mLog("[H] ok b=%d i=%d o=%d\n", oBool != 0, oInt != 0, oObj != 0);
 
-    /* 0.6s：把上一版残留的 -switch 全清 0（此时 gMir=0，直接落盘 0） */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        @autoreleasepool {
-            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-            NSDictionary *d = [ud dictionaryRepresentation];
-            int cnt = 0;
-            for (NSString *k in d) {
-                if (![k isKindOfClass:[NSString class]]) continue;
-                if (![k hasSuffix:@"-switch"]) continue;
-                [ud setBool:NO forKey:k];
-                cnt++;
-            }
-            mLog("[C] disk switch cleared=%d\n", cnt);
+        /* 3.5s：用户已进游戏，快照键名（只记名，不取值，不写盘） */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            @autoreleasepool { seedKeys(); gMir = 1; mLog("[!] MIR ON\n"); }
+        });
 
-            /* 基线快照：此刻用户还没进菜单 */
-            snapBase();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ beat(); });
 
-            gMir = 1;
-            mLog("[!] MIR ON\n");
-        }
-    });
-
-    /* 1.2s：起浮层 */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ beat(); });
-
-    /* 4s：开噪声日志 */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ gVerb = 1; mLog("[!] VERB ON\n"); });
-
-    /* 12s 起每 6s diff 一次，共 5 次 */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ diffTick(1, 5); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(14.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ diffTick(1, 4); });
+    } @catch (NSException *e) {}
 }
