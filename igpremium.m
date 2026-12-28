@@ -1,233 +1,237 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
-#import <mach-o/dyld.h>
-#import <dlfcn.h>
+#import <unistd.h>
+#import <fcntl.h>
 #import <string.h>
+#import <strings.h>
 #import <stdarg.h>
+#import <stdlib.h>
 
-#define LOG_FILE [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/igpremium_dump.txt"]
-#define LOG_MAX  8388608ULL
-#define BIGVAL   999999
+static int  gFd = -1;
+static int  gDepth = 0;
+static __thread int tDepth = 0;
 
-static NSLock *gLock = nil;
-static BOOL    gGone = NO;
-
-static void L(NSString *fmt, ...) {
-    if (gGone) return;
+static void L(const char *fmt, ...) {
+    if (gFd < 0) return;
+    char b[3072];
     va_list ap; va_start(ap, fmt);
-    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    int n = vsnprintf(b, sizeof(b) - 2, fmt, ap);
     va_end(ap);
-    [gLock lock];
-    @autoreleasepool {
-        NSFileManager *fm = [NSFileManager defaultManager];
-        if (![fm fileExistsAtPath:LOG_FILE])
-            [fm createFileAtPath:LOG_FILE contents:[NSData data] attributes:nil];
-        NSDictionary *at = [fm attributesOfItemAtPath:LOG_FILE error:nil];
-        if ([[at objectForKey:NSFileSize] unsignedLongLongValue] > LOG_MAX) { gGone = YES; [gLock unlock]; return; }
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:LOG_FILE];
-        [fh seekToEndOfFile];
-        [fh writeData:[s dataUsingEncoding:NSUTF8StringEncoding]];
-        [fh closeFile];
-    }
-    [gLock unlock];
+    if (n <= 0) return;
+    if (n > (int)sizeof(b) - 2) n = (int)sizeof(b) - 2;
+    b[n++] = '\n';
+    write(gFd, b, n);
 }
 
-static void swz(Class c, SEL s, IMP n, IMP *o) {
-    if (!c || !s) return;
-    Method m = class_getInstanceMethod(c, s);
-    if (!m) return;
-    if (o && !*o) *o = method_getImplementation(m);
-    method_setImplementation(m, n);
+static const char *CS(id o) {
+    if (!o) return "(nil)";
+    @try {
+        if ([o isKindOfClass:[NSString class]]) {
+            const char *c = [(NSString *)o UTF8String];
+            return c ? c : "(utf8fail)";
+        }
+        NSString *d = [o description];
+        const char *c = d ? [d UTF8String] : NULL;
+        return c ? c : "(null)";
+    } @catch (NSException *e) { return "(exc)"; }
 }
 
-/* 便宜的键名过滤：先看 cstring，命中才做字符串操作 */
 static BOOL susKey(id k) {
-    if (![k isKindOfClass:[NSString class]]) return NO;
-    NSUInteger len = [(NSString *)k length];
-    if (len < 4 || len > 72) return NO;
-    const char *c = [(NSString *)k UTF8String];
-    if (!c) return NO;
-    if (strncasecmp(c, "cheat", 5) == 0)  return YES;
-    if (strncasecmp(c, "vip", 3) == 0)    return YES;
-    if (strncasecmp(c, "entitle", 7) == 0) return YES;
-    if (strcasestr(c, "limit"))    return YES;
-    if (strcasestr(c, "premium"))  return YES;
-    if (strcasestr(c, "unlock"))   return YES;
-    if (strcasestr(c, "subscri"))  return YES;
-    if (strcasestr(c, "purchase")) return YES;
+    if (!k) return NO;
+    @try {
+        if (![k isKindOfClass:[NSString class]]) return NO;
+        const char *c = [(NSString *)k UTF8String];
+        if (!c) return NO;
+        size_t n = strlen(c);
+        if (n < 4 || n > 90) return NO;
+        if (strncasecmp(c, "cheat", 5) == 0)   return YES;
+        if (strncasecmp(c, "vip", 3) == 0)     return YES;
+        if (strncasecmp(c, "entitle", 7) == 0) return YES;
+        if (strcasestr(c, "limit"))    return YES;
+        if (strcasestr(c, "premium"))  return YES;
+        if (strcasestr(c, "unlock"))   return YES;
+        if (strcasestr(c, "subscri"))  return YES;
+        if (strcasestr(c, "purchase")) return YES;
+        if (strcasestr(c, "authoriz")) return YES;
+        return NO;
+    } @catch (NSException *e) { return NO; }
+}
+
+static BOOL isCL(id k) {
+    if (!k) return NO;
+    @try {
+        if (![k isKindOfClass:[NSString class]]) return NO;
+        const char *c = [(NSString *)k UTF8String];
+        if (!c) return NO;
+        size_t n = strlen(c);
+        if (n < 10) return NO;
+        for (size_t i = 0; i + 10 <= n; i++)
+            if (strncasecmp(c + i, "cheatlimit", 10) == 0) return YES;
+        return NO;
+    } @catch (NSException *e) { return NO; }
+}
+
+static BOOL hasBytes(const void *p, size_t n, const char *needle) {
+    size_t m = strlen(needle);
+    if (!p || n < m) return NO;
+    const char *h = (const char *)p;
+    for (size_t i = 0; i + m <= n; i++)
+        if (h[i] == needle[0] && memcmp(h + i, needle, m) == 0) return YES;
     return NO;
 }
 
-static BOOL isCheatLimitKey(id k) {
-    if (![k isKindOfClass:[NSString class]]) return NO;
-    return [[(NSString *)k lowercaseString] rangeOfString:@"cheatlimit"].location != NSNotFound;
-}
+/* ---------- UserDefaults ---------- */
+static IMP gUD_int = NULL, gUD_bool = NULL, gUD_obj = NULL, gUD_dict = NULL;
 
-/* ================= UserDefaults ================= */
-static IMP gOUDInt = NULL, gOUDBool = NULL, gOUDObj = NULL, gOUDSet = NULL, gOUDDict = NULL;
-
-static long myUDInt(id self, SEL _cmd, NSString *k) {
-    long v = ((long(*)(id, SEL, NSString *))gOUDInt)(self, _cmd, k);
-    if (susKey(k)) L(@"[UD-int]  %@ = %ld\n", k, v);
-    if (isCheatLimitKey(k)) { L(@"[UD-int]  FORCE %@ %ld -> %d\n", k, v, BIGVAL); return BIGVAL; }
+static NSInteger hUD_int(id s, SEL c, id k) {
+    NSInteger v = ((NSInteger(*)(id, SEL, id))gUD_int)(s, c, k);
+    if (!tDepth) {
+        tDepth = 1;
+        if (susKey(k)) L("[UD-int] %s = %ld", CS(k), (long)v);
+        tDepth = 0;
+    }
+    if (isCL(k)) { if (!tDepth) { tDepth = 1; L("[UD-int] FORCE %s -> 999999", CS(k)); tDepth = 0; } return 999999; }
     return v;
 }
 
-static BOOL myUDBool(id self, SEL _cmd, NSString *k) {
-    BOOL v = ((BOOL(*)(id, SEL, NSString *))gOUDBool)(self, _cmd, k);
-    if (susKey(k)) L(@"[UD-bool] %@ = %d\n", k, (int)v);
-    return v;
-}
-
-static id myUDObj(id self, SEL _cmd, NSString *k) {
-    id v = ((id(*)(id, SEL, NSString *))gOUDObj)(self, _cmd, k);
-    if (susKey(k)) L(@"[UD-obj]  %@ = %@\n", k, v);
-    if (isCheatLimitKey(k) && [v isKindOfClass:[NSNumber class]]) {
-        L(@"[UD-obj]  FORCE %@ -> %d\n", k, BIGVAL);
-        return [NSNumber numberWithInt:BIGVAL];
+static BOOL hUD_bool(id s, SEL c, id k) {
+    BOOL v = ((BOOL(*)(id, SEL, id))gUD_bool)(s, c, k);
+    if (!tDepth) {
+        tDepth = 1;
+        if (susKey(k)) L("[UD-bool] %s = %d", CS(k), (int)v);
+        tDepth = 0;
     }
     return v;
 }
 
-static void myUDSet(id self, SEL _cmd, id v, NSString *k) {
-    if (susKey(k)) L(@"[UD-set]  %@ = %@\n", k, v);
-    ((void(*)(id, SEL, id, NSString *))gOUDSet)(self, _cmd, v, k);
-}
-
-static NSDictionary *myUDDict(id self, SEL _cmd) {
-    NSDictionary *d = ((NSDictionary *(*)(id, SEL))gOUDDict)(self, _cmd);
-    @try {
-        L(@"[UD-DUMP] %lu keys\n", (unsigned long)d.count);
-        for (id k in d) { if (susKey(k)) L(@"   %@ = %@\n", k, [d objectForKey:k]); }
-    } @catch (NSException *e) {}
-    return d;
-}
-
-/* ================= NSDictionary ================= */
-static IMP gDObj = NULL, gDSet = NULL;
-
-static id myDObj(id self, SEL _cmd, id k) {
-    id v = ((id(*)(id, SEL, id))gDObj)(self, _cmd, k);
-    if (susKey(k)) {
-        L(@"[DICT] %s[%@] = %@\n", class_getName([self class]), k, v);
-        if (isCheatLimitKey(k) && [v isKindOfClass:[NSNumber class]]) {
-            L(@"[DICT] FORCE %@ -> %d\n", k, BIGVAL);
-            return [NSNumber numberWithInt:BIGVAL];
-        }
+static id hUD_obj(id s, SEL c, id k) {
+    id v = ((id(*)(id, SEL, id))gUD_obj)(s, c, k);
+    if (!tDepth) {
+        tDepth = 1;
+        if (susKey(k)) L("[UD-obj] %s = %s", CS(k), CS(v));
+        tDepth = 0;
+    }
+    if (isCL(k) && [v isKindOfClass:[NSNumber class]]) {
+        if (!tDepth) { tDepth = 1; L("[UD-obj] FORCE %s -> 999999", CS(k)); tDepth = 0; }
+        return [NSNumber numberWithInt:999999];
     }
     return v;
 }
 
-static void myDSet(id self, SEL _cmd, id v, id k) {
-    if (susKey(k)) L(@"[DICT-SET] %s[%@] = %@\n", class_getName([self class]), k, v);
-    ((void(*)(id, SEL, id, id))gDSet)(self, _cmd, v, k);
-}
-
-/* ================= JSON ================= */
-static IMP gJData = NULL, gJObj = NULL;
-
-static NSData *myJData(id self, SEL _cmd, id obj, NSInteger opt, NSError **err) {
-    NSData *d = ((NSData *(*)(id, SEL, id, NSInteger, NSError **))gJData)(self, _cmd, obj, opt, err);
+static id hUD_dict(id s, SEL c) {
+    id d = ((id(*)(id, SEL))gUD_dict)(s, c);
+    if (tDepth) return d;
+    tDepth = 1;
     @try {
-        if (d.length < 200000) {
-            NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
-            if (s && ([s rangeOfString:@"cheat" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                      [s rangeOfString:@"vip" options:NSCaseInsensitiveSearch].location != NSNotFound))
-                L(@"[JSON-OUT] %@\n", [s substringToIndex:MIN(s.length, 700)]);
+        if ([d isKindOfClass:[NSDictionary class]]) {
+            NSArray *ks = [d allKeys];
+            L("[UD-DUMP] %lu keys", (unsigned long)[ks count]);
+            NSUInteger shown = 0;
+            for (id k in ks) {
+                if (susKey(k)) { L("   %s = %s", CS(k), CS([d objectForKey:k])); if (++shown > 120) break; }
+            }
         }
-    } @catch (NSException *e) {}
+    } @catch (NSException *e) { L("[UD-DUMP] exc %s", CS([e reason])); }
+    tDepth = 0;
     return d;
 }
 
-static id myJObj(id self, SEL _cmd, NSData *data, NSInteger opt, NSError **err) {
+/* ---------- NSDictionary 只读监听 ---------- */
+static IMP gDI = NULL, gDM = NULL;
+
+static id hDictI(id s, SEL c, id k) {
+    id v = ((id(*)(id, SEL, id))gDI)(s, c, k);
+    if (tDepth || !susKey(k)) return v;
+    if (isCL(k)) {
+        L("[DICT-I] %s = %s   *** CHEATLIMIT ***", CS(k), CS(v));
+        if ([v isKindOfClass:[NSNumber class]]) return [NSNumber numberWithInt:999999];
+        return v;
+    }
+    tDepth = 1;
+    L("[DICT-I] %s = %s", CS(k), CS(v));
+    tDepth = 0;
+    return v;
+}
+
+static id hDictM(id s, SEL c, id k) {
+    id v = ((id(*)(id, SEL, id))gDM)(s, c, k);
+    if (tDepth || !susKey(k)) return v;
+    tDepth = 1;
+    L("[DICT-M] %s = %s", CS(k), CS(v));
+    tDepth = 0;
+    return v;
+}
+
+/* ---------- JSON 解析入口 ---------- */
+static IMP gJP = NULL;
+
+static id hJParse(id cls, SEL c, NSData *data, NSInteger opt, NSError **err) {
     @try {
-        if (data.length < 200000) {
-            const char *p = (const char *)data.bytes;
-            size_t n = data.length;
-            BOOL hit = NO;
-            if (memmem(p, n, "cheat", 5)) hit = YES;
-            if (!hit && memmem(p, n, "Cheat", 5)) hit = YES;
-            if (!hit && memmem(p, n, "vip", 3)) hit = YES;
-            if (!hit && memmem(p, n, "ViP", 3)) hit = YES;
-            if (hit) {
-                NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-                if (!s) s = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
-                if (s) L(@"[JSON-IN] %@\n", [s substringToIndex:MIN(s.length, 700)]);
+        if (data && [data length] > 0 && [data length] < 400000) {
+            const void *p = [data bytes];
+            size_t n = (size_t)[data length];
+            if (hasBytes(p, n, "cheat") || hasBytes(p, n, "Cheat") ||
+                hasBytes(p, n, "vip")   || hasBytes(p, n, "ViP")) {
+                NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                if (!str) str = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+                if (str) {
+                    NSUInteger len = [str length];
+                    NSString *cut = [str substringToIndex:MIN(len, (NSUInteger)900)];
+                    L("[JSON] %s", CS(cut));
+                }
             }
         }
     } @catch (NSException *e) {}
-    return ((id(*)(id, SEL, NSData *, NSInteger, NSError **))gJObj)(self, _cmd, data, opt, err);
+    return ((id(*)(id, SEL, NSData *, NSInteger, NSError **))gJP)(cls, c, data, opt, err);
 }
 
-/* ================= 文件读取 ================= */
-static IMP gDFile = NULL;
-
-static id myDFile(id self, SEL _cmd, NSString *p) {
-    @try {
-        if ([p isKindOfClass:[NSString class]]) {
-            NSString *low = [p lowercaseString];
-            if ([low rangeOfString:@"vip"].location != NSNotFound ||
-                [low rangeOfString:@"authent"].location != NSNotFound ||
-                [low rangeOfString:@"entitle"].location != NSNotFound ||
-                [low rangeOfString:@"igg"].location != NSNotFound ||
-                [low rangeOfString:@"cheat"].location != NSNotFound ||
-                [low rangeOfString:@"iosgods"].location != NSNotFound)
-                L(@"[FILE] %@\n", p);
-        }
-    } @catch (NSException *e) {}
-    return ((id(*)(id, SEL, NSString *))gDFile)(self, _cmd, p);
+/* ---------- 安装 ---------- */
+static void hookCls(Class c, SEL s, IMP n, IMP *o) {
+    if (!c || !s) return;
+    Method m = class_getInstanceMethod(c, s);
+    if (!m) { L("[hook] miss %s %s", class_getName(c), sel_getName(s)); return; }
+    IMP cur = method_getImplementation(m);
+    if (cur == n) return;
+    if (o && !*o) *o = cur;
+    method_setImplementation(m, n);
+    L("[hook] ok %s %s", class_getName(c), sel_getName(s));
 }
 
-/* ================= 安装 ================= */
 static void installAll(void) {
     Class ud = [NSUserDefaults class];
-    swz(ud, @selector(integerForKey:), (IMP)myUDInt,  &gOUDInt);
-    swz(ud, @selector(boolForKey:),    (IMP)myUDBool, &gOUDBool);
-    swz(ud, @selector(objectForKey:),  (IMP)myUDObj,  &gOUDObj);
-    swz(ud, @selector(setObject:forKey:), (IMP)myUDSet, &gOUDSet);
-    swz(ud, @selector(dictionaryRepresentation), (IMP)myUDDict, &gOUDDict);
+    hookCls(ud, @selector(integerForKey:), (IMP)hUD_int, &gUD_int);
+    hookCls(ud, @selector(boolForKey:), (IMP)hUD_bool, &gUD_bool);
+    hookCls(ud, @selector(objectForKey:), (IMP)hUD_obj, &gUD_obj);
+    hookCls(ud, @selector(dictionaryRepresentation), (IMP)hUD_dict, &gUD_dict);
 
-    NSArray *dcls = @[@"NSDictionary", @"NSMutableDictionary", @"__NSDictionaryI",
-                      @"__NSDictionaryM", @"__NSCFDictionary", @"__NSDictionary0"];
-    for (NSString *n in dcls) {
-        Class c = NSClassFromString(n);
-        if (!c) continue;
-        swz(c, @selector(objectForKey:), (IMP)myDObj, &gDObj);
-        swz(c, @selector(setObject:forKey:), (IMP)myDSet, &gDSet);
-    }
+    Class ci = NSClassFromString(@"__NSDictionaryI");
+    Class cm = NSClassFromString(@"__NSDictionaryM");
+    Class cb = NSClassFromString(@"NSDictionary");
+    if (cb) hookCls(object_getClass(cb), @selector(dictionaryWithObjects:forKeys:count:), NULL, NULL);
+    if (ci) hookCls(ci, @selector(objectForKey:), (IMP)hDictI, &gDI);
+    if (cm) hookCls(cm, @selector(objectForKey:), (IMP)hDictM, &gDM);
 
     Class js = NSClassFromString(@"NSJSONSerialization");
-    if (js) {
-        swz(object_getClass(js), @selector(dataWithJSONObject:options:error:), (IMP)myJData, &gJData);
-        swz(object_getClass(js), @selector(JSONObjectWithData:options:error:), (IMP)myJObj, &gJObj);
-    }
-
-    swz([NSData class], @selector(dataWithContentsOfFile:), (IMP)myDFile, &gDFile);
-    L(@"[hook] installed\n");
+    if (js) hookCls(object_getClass(js), @selector(JSONObjectWithData:options:error:), (IMP)hJParse, &gJP);
 }
 
 __attribute__((constructor))
 static void init_dylib(void) {
-    gLock = [[NSLock alloc] init];
-    L(@"\n\n===== igpremium v3.7 start %@ =====\n", [NSDate date]);
+    const char *home = getenv("HOME");
+    char p[1024];
+    if (home) snprintf(p, sizeof(p), "%s/Documents/igpremium_dump.txt", home);
+    else snprintf(p, sizeof(p), "/tmp/igpremium_dump.txt");
+    gFd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    L("===== igpremium v3.8 start =====");
     installAll();
-    for (int i = 1; i <= 8; i++) {
+    for (int i = 1; i <= 6; i++) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((4.0 * i) * NSEC_PER_SEC)),
                        dispatch_get_global_queue(0, 0), ^{
-            @autoreleasepool {
-                [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
-                if (i == 2 || i == 5) {
-                    L(@"--- listing prefs dirs ---\n");
-                    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES);
-                    for (NSString *d in dirs) {
-                        NSFileManager *fm = [NSFileManager defaultManager];
-                        NSArray *files = [fm contentsOfDirectoryAtPath:[d stringByAppendingPathComponent:@"Preferences"] error:nil];
-                        for (NSString *f in files) L(@"   pref: %@\n", f);
-                    }
-                }
-            }
+            if (tDepth) return;
+            tDepth = 1;
+            @try { [[NSUserDefaults standardUserDefaults] dictionaryRepresentation]; }
+            @catch (NSException *e) {}
+            tDepth = 0;
         });
     }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(34.0 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(0, 0), ^{ L(@"===== v3.7 idle =====\n"); });
 }
