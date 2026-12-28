@@ -1,9 +1,10 @@
-// igpremium.m -- v3.27  MIRROR + LIMIT PROBE + PAYWALL BLOCK
+// igpremium.m -- v3.29  MIRROR + MENU CLASS PROBE + KEYWORD SWIZZLE
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <strings.h>
 
@@ -12,18 +13,17 @@ static ZRect ZMakeRect(double x, double y, double w, double h) {
     ZRect r; r.x = x; r.y = y; r.w = w; r.h = h; return r;
 }
 
-#define MLB 2600
+#define MLB 3200
 static char gMBuf[MLB];
 static int  gMLen;
-static char gOut[3200];
+static char gOut[3600];
 
 static volatile int gMir;
 static id gLab;
 static __thread int tBusy;
-static volatile int pLogN;
 
 static void mLog(const char *fmt, ...) {
-    if (gMLen > MLB - 400) {
+    if (gMLen > MLB - 500) {
         int cut = MLB / 2;
         memmove(gMBuf, gMBuf + cut, (size_t)(gMLen - cut));
         gMLen -= cut;
@@ -42,31 +42,10 @@ static int ciHas(const char *s, const char *sub) {
     return 0;
 }
 
-static int isSw(const char *k) {
-    if (!k) return 0;
-    return (ciHas(k, "switch") != 0);
-}
-
-static int isLimitKey(const char *k) {
-    if (!k) return 0;
-    if (ciHas(k, "cheatlimit")) return 1;
-    if (ciHas(k, "cheat_limit")) return 1;
-    if (ciHas(k, "limit")) return 1;
-    return 0;
-}
-
-static int isVipKey(const char *k) {
-    if (!k) return 0;
-    if (ciHas(k, "vip")) return 1;
-    if (ciHas(k, "premium")) return 1;
-    if (ciHas(k, "subscribed")) return 1;
-    if (ciHas(k, "granted")) return 1;
-    if (ciHas(k, "ispro")) return 1;
-    return 0;
-}
+static int isSw(const char *k) { return k ? ciHas(k, "switch") : 0; }
 
 /* ---------------- mirror ---------------- */
-#define MK_MAX 140
+#define MK_MAX 160
 static char mKey[MK_MAX][48];
 static signed char mVal[MK_MAX];
 static int  mN;
@@ -78,15 +57,15 @@ static int mFind(const char *k) {
 
 static void mSet(const char *k, int v) {
     int i = mFind(k);
-    if (i >= 0) { mVal[i] = (signed char)v; return; }
+    if (i >= 0) { mVal[i] = (signed char)(v ? 1 : 0); return; }
     if (mN >= MK_MAX) return;
     strncpy(mKey[mN], k, 47);
     mKey[mN][47] = 0;
-    mVal[mN] = (signed char)v;
+    mVal[mN] = (signed char)(v ? 1 : 0);
     mN++;
 }
 
-/* ---------------- defaults hooks ---------------- */
+/* ---------------- defaults hooks（只保留镜像，去掉了全部 limit/vip 猜测） ---------------- */
 static BOOL      (*oBool)(id, SEL, id);
 static NSInteger (*oInt)(id, SEL, id);
 static id        (*oObj)(id, SEL, id);
@@ -98,16 +77,11 @@ static void      (*oRem)(id, SEL, id);
 static BOOL zBool(id self, SEL _cmd, id key) {
     if (!oBool) return NO;
     @try {
-        if (key && [key isKindOfClass:[NSString class]]) {
+        if (gMir && key && [key isKindOfClass:[NSString class]]) {
             const char *k = [key UTF8String];
-            if (k && isLimitKey(k)) { mLog("[L] Rb %s -> YES\n", k); return YES; }
-            if (k && isVipKey(k))   { mLog("[L] Rb %s -> YES\n", k); return YES; }
-            if (gMir && k && isSw(k)) {
+            if (k && isSw(k)) {
                 int i = mFind(k);
-                if (i < 0 || mVal[i] < 0) {
-                    mSet(k, oBool(self, _cmd, key) ? 1 : 0);
-                    i = mFind(k);
-                }
+                if (i < 0 || mVal[i] < 0) { mSet(k, oBool(self, _cmd, key) ? 1 : 0); i = mFind(k); }
                 if (i >= 0) return mVal[i] ? YES : NO;
             }
         }
@@ -118,15 +92,11 @@ static BOOL zBool(id self, SEL _cmd, id key) {
 static NSInteger zInt(id self, SEL _cmd, id key) {
     if (!oInt) return 0;
     @try {
-        if (key && [key isKindOfClass:[NSString class]]) {
+        if (gMir && key && [key isKindOfClass:[NSString class]]) {
             const char *k = [key UTF8String];
-            if (k && isLimitKey(k)) { mLog("[L] Ri %s -> 9999\n", k); return (NSInteger)9999; }
-            if (gMir && k && isSw(k)) {
+            if (k && isSw(k)) {
                 int i = mFind(k);
-                if (i < 0 || mVal[i] < 0) {
-                    mSet(k, (int)oInt(self, _cmd, key));
-                    i = mFind(k);
-                }
+                if (i < 0 || mVal[i] < 0) { mSet(k, (int)oInt(self, _cmd, key)); i = mFind(k); }
                 if (i >= 0) return (NSInteger)mVal[i];
             }
         }
@@ -137,18 +107,9 @@ static NSInteger zInt(id self, SEL _cmd, id key) {
 static id zObj(id self, SEL _cmd, id key) {
     if (!oObj) return nil;
     @try {
-        if (key && [key isKindOfClass:[NSString class]]) {
+        if (gMir && key && [key isKindOfClass:[NSString class]]) {
             const char *k = [key UTF8String];
-            if (k && isLimitKey(k)) {
-                mLog("[L] Ro %s -> 9999\n", k);
-                return [NSNumber numberWithInteger:9999];
-            }
-            if (k && isVipKey(k)) {
-                id old = oObj(self, _cmd, key);
-                if (!old) { mLog("[L] Ro %s -> YES\n", k); return [NSNumber numberWithBool:YES]; }
-                return old;
-            }
-            if (gMir && k && isSw(k)) {
+            if (k && isSw(k)) {
                 int i = mFind(k);
                 if (i < 0 || mVal[i] < 0) {
                     id old = oObj(self, _cmd, key);
@@ -169,13 +130,7 @@ static void zSetB(id self, SEL _cmd, BOOL v, id key) {
     @try {
         if (key && [key isKindOfClass:[NSString class]]) {
             const char *k = [key UTF8String];
-            if (k && isSw(k)) {
-                mSet(k, v ? 1 : 0);
-                tBusy = 1;
-                oSetB(self, _cmd, NO, key);
-                tBusy = 0;
-                return;
-            }
+            if (k && isSw(k)) { mSet(k, v ? 1 : 0); tBusy = 1; oSetB(self, _cmd, NO, key); tBusy = 0; return; }
         }
     } @catch (NSException *e) { tBusy = 0; }
     oSetB(self, _cmd, v, key);
@@ -187,13 +142,7 @@ static void zSetI(id self, SEL _cmd, NSInteger v, id key) {
     @try {
         if (key && [key isKindOfClass:[NSString class]]) {
             const char *k = [key UTF8String];
-            if (k && isSw(k)) {
-                mSet(k, (int)v);
-                tBusy = 1;
-                oSetI(self, _cmd, 0, key);
-                tBusy = 0;
-                return;
-            }
+            if (k && isSw(k)) { mSet(k, (int)v); tBusy = 1; oSetI(self, _cmd, 0, key); tBusy = 0; return; }
         }
     } @catch (NSException *e) { tBusy = 0; }
     oSetI(self, _cmd, v, key);
@@ -210,12 +159,10 @@ static void zSetO(id self, SEL _cmd, id v, id key) {
                 if (v && [v respondsToSelector:@selector(boolValue)]) b = [v boolValue] ? 1 : 0;
                 mSet(k, b);
                 id z = nil;
-                if ([v isKindOfClass:[NSString class]])     z = @"0";
-                else if ([v isKindOfClass:[NSNumber class]]) z = [NSNumber numberWithBool:NO];
+                if ([v isKindOfClass:[NSString class]])      z = @"0";
+                else if ([v isKindOfClass:[NSNumber class]])  z = [NSNumber numberWithBool:NO];
                 if (!z) z = [NSNumber numberWithBool:NO];
-                tBusy = 1;
-                oSetO(self, _cmd, z, key);
-                tBusy = 0;
+                tBusy = 1; oSetO(self, _cmd, z, key); tBusy = 0;
                 return;
             }
         }
@@ -254,33 +201,191 @@ static void installDefaultsHooks(void) {
     mLog("[H] def ok b=%d i=%d o=%d\n", oBool != 0, oInt != 0, oObj != 0);
 }
 
-/* ---------------- paywall block ---------------- */
+/* ---------------- 关键字 swizzle ---------------- */
+static BOOL zYes(id self, SEL _cmd) { return YES; }
+
+static int kwWant(const char *n) {
+    if (!n) return 0;
+    if (ciHas(n, "vip"))        return 1;
+    if (ciHas(n, "premium"))    return 1;
+    if (ciHas(n, "ispro"))      return 1;
+    if (ciHas(n, "hasaccess"))  return 1;
+    if (ciHas(n, "limitreach")) return 1;
+    if (ciHas(n, "canenable"))  return 1;
+    if (ciHas(n, "isunlock"))   return 1;
+    if (ciHas(n, "issubscrib")) return 1;
+    if (ciHas(n, "ispurchas"))  return 1;
+    if (ciHas(n, "allowed"))    return 1;
+    if (ciHas(n, "isenabled"))  return 1;
+    return 0;
+}
+
+#define PROBED_MAX 6
+static const void *gProbed[PROBED_MAX];
+static int gProbedN;
+
+static int alreadyProbed(Class c) {
+    for (int i = 0; i < gProbedN; i++) if ((const void *)c == gProbed[i]) return 1;
+    return 0;
+}
+
+static void probeClass(Class c) {
+    if (!c || alreadyProbed(c)) return;
+    if (gProbedN < PROBED_MAX) gProbed[gProbedN++] = (const void *)c;
+
+    const char *cn = class_getName(c);
+    mLog("=== CLASS %s\n", cn);
+
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(c, &n);
+    if (ms) {
+        mLog("[m] count=%u\n", n);
+        unsigned int cap = n < 55 ? n : 55;
+        int hit = 0;
+        for (unsigned int i = 0; i < cap; i++) {
+            const char *sn = sel_getName(method_getName(ms[i]));
+            if (!sn) continue;
+            char cut[46];
+            strncpy(cut, sn, 45); cut[45] = 0;
+            mLog("  .%s\n", cut);
+
+            if (kwWant(sn)) {
+                const char *enc = method_getTypeEncoding(ms[i]);
+                unsigned na = method_getNumberOfArguments(ms[i]);
+                if (enc && na == 2 && (enc[0] == 'B' || enc[0] == 'c')) {
+                    method_setImplementation(ms[i], (IMP)zYes);
+                    mLog("  >> FORCE YES %s\n", cut);
+                    hit++;
+                }
+            }
+        }
+        mLog("[m] forced=%d\n", hit);
+        free(ms);
+    }
+
+    unsigned int ivn = 0;
+    Ivar *ivs = class_copyIvarList(c, &ivn);
+    if (ivs) {
+        mLog("[i] count=%u\n", ivn);
+        unsigned int cap = ivn < 26 ? ivn : 26;
+        for (unsigned int i = 0; i < cap; i++) {
+            const char *in = ivar_getName(ivs[i]);
+            const char *it = ivar_getTypeEncoding(ivs[i]);
+            if (in && it) {
+                char a[40], b[26];
+                strncpy(a, in, 39); a[39] = 0;
+                strncpy(b, it, 25); b[25] = 0;
+                mLog("  i.%s : %s\n", a, b);
+            }
+        }
+        free(ivs);
+    }
+    mLog("=== END %s\n", cn);
+}
+
+/* ---------------- 视图文字采集 + 付费页识别 ---------------- */
+static id cls(const char *n) { return (id)objc_getClass(n); }
+
+static BOOL isKind(id o, const char *cn) {
+    Class c = objc_getClass(cn);
+    if (!o || !c) return NO;
+    return ((BOOL(*)(id, SEL, Class))objc_msgSend)(o, sel_registerName("isKindOfClass:"), c);
+}
+
+static void collectText(id v, char *out, int cap, int depth) {
+    if (!v || depth > 14) return;
+    int len = (int)strlen(out);
+    if (len > cap - 120) return;
+    @try {
+        if (isKind(v, "UILabel")) {
+            id t = ((id(*)(id, SEL))objc_msgSend)(v, sel_registerName("text"));
+            if (t && isKind(t, "NSString")) {
+                const char *ts = [t UTF8String];
+                if (ts) {
+                    int n = (int)strlen(ts);
+                    if (len + n + 2 < cap) { memcpy(out + len, ts, (size_t)n); out[len + n] = '|'; out[len + n + 1] = 0; }
+                }
+            }
+        } else if (isKind(v, "UIButton")) {
+            id t = ((id(*)(id, SEL, unsigned long))objc_msgSend)(v, sel_registerName("titleForState:"), (unsigned long)0);
+            if (t && isKind(t, "NSString")) {
+                const char *ts = [t UTF8String];
+                if (ts) {
+                    int n = (int)strlen(ts);
+                    if (len + n + 2 < cap) { memcpy(out + len, ts, (size_t)n); out[len + n] = '|'; out[len + n + 1] = 0; }
+                }
+            }
+        }
+        id subs = ((id(*)(id, SEL))objc_msgSend)(v, sel_registerName("subviews"));
+        if (!subs) return;
+        NSUInteger n = ((NSUInteger(*)(id, SEL))objc_msgSend)(subs, sel_registerName("count"));
+        if (n > 60) n = 60;
+        for (NSUInteger i = 0; i < n; i++) {
+            id s = ((id(*)(id, SEL, NSUInteger))objc_msgSend)(subs, sel_registerName("objectAtIndex:"), i);
+            collectText(s, out, cap, depth + 1);
+        }
+    } @catch (NSException *e) {}
+}
+
+static void inspectVC(id vc) {
+    @autoreleasepool {
+        if (!vc) return;
+        Class c = object_getClass(vc);
+        const char *cn = c ? class_getName(c) : "nil";
+
+        probeClass(c);
+
+        char *buf = (char *)malloc(2000);
+        if (!buf) return;
+        buf[0] = 0;
+        @try {
+            id view = ((id(*)(id, SEL))objc_msgSend)(vc, sel_registerName("view"));
+            collectText(view, buf, 2000, 0);
+        } @catch (NSException *e) {}
+
+        char head[70];
+        strncpy(head, buf, 69); head[69] = 0;
+        mLog("[V] %s :: %s\n", cn, head);
+
+        int pay = 0;
+        if (ciHas(buf, "cheat limit"))        pay = 1;
+        if (ciHas(buf, "cheats at a time"))   pay = 1;
+        if (ciHas(buf, "unlimited mod menu")) pay = 1;
+        if (ciHas(buf, "maybe later"))        pay = 1;
+
+        if (pay) {
+            mLog("[K] PAYWALL TEXT HIT\n");
+            @try {
+                ((void(*)(id, SEL, BOOL, id))objc_msgSend)(vc, sel_registerName("dismissViewControllerAnimated:completion:"), NO, nil);
+                mLog("[K] dismissed\n");
+            } @catch (NSException *e) { mLog("[K] dismiss fail\n"); }
+        }
+        free(buf);
+    }
+}
+
+/* ---------------- present hook ---------------- */
 static void (*oPres)(id, SEL, id, BOOL, id);
 
-static int isPaywallClass(const char *cn) {
-    if (!cn) return 0;
-    if (ciHas(cn, "vip"))        return 1;
-    if (ciHas(cn, "paywall"))    return 1;
-    if (ciHas(cn, "limit"))      return 1;
-    if (ciHas(cn, "embedded"))   return 1;
-    if (ciHas(cn, "purchase"))   return 1;
-    if (ciHas(cn, "checkout"))   return 1;
+static int isSys(const char *cn) {
+    if (!cn) return 1;
+    if (strncmp(cn, "SF", 2) == 0) return 1;
+    if (strncmp(cn, "_UI", 3) == 0) return 1;
+    if (strncmp(cn, "UI", 2) == 0) return 1;
     return 0;
 }
 
 static void zPres(id self, SEL _cmd, id vc, BOOL anim, id comp) {
-    const char *cn = vc ? object_getClassName(vc) : "nil";
-    @try {
-        if (pLogN < 30) { mLog("[P] %s\n", cn); pLogN++; }
-    } @catch (NSException *e) {}
-    if (isPaywallClass(cn)) {
-        @try { mLog("[P] BLOCK %s\n", cn); } @catch (NSException *e) {}
-        return;
-    }
     if (oPres) oPres(self, _cmd, vc, anim, comp);
+    if (!vc) return;
+    const char *cn = object_getClassName(vc);
+    if (isSys(cn)) return;
+    @try { mLog("[P] %.60s\n", cn); } @catch (NSException *e) {}
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ inspectVC(vc); });
 }
 
-static void installVCViewHooks(void) {
+static void installVCHooks(void) {
     Class c = objc_getClass("UIViewController");
     if (!c) { mLog("[H] no UIViewController\n"); return; }
     Method m = class_getInstanceMethod(c, sel_registerName("presentViewController:animated:completion:"));
@@ -292,7 +397,6 @@ static void installVCViewHooks(void) {
 }
 
 /* ---------------- overlay ---------------- */
-static id cls(const char *n) { return (id)objc_getClass(n); }
 typedef id (*FInitFrame)(id, SEL, ZRect);
 
 static id pickWin(void) {
@@ -314,15 +418,15 @@ static void attachOverlay(void) {
         if (!w) return;
         id lab = ((id(*)(id, SEL))objc_msgSend)(cls("UILabel"), sel_registerName("alloc"));
         if (!lab) return;
-        ZRect r = ZMakeRect(6, 58, 350, 330);
+        ZRect r = ZMakeRect(6, 50, 362, 400);
         lab = ((FInitFrame)objc_msgSend)(lab, sel_registerName("initWithFrame:"), r);
         if (!lab) return;
         id col = ((id(*)(id, SEL, double, double, double, double))objc_msgSend)(
-            cls("UIColor"), sel_registerName("colorWithRed:green:blue:alpha:"), 1.0, 1.0, 1.0, 0.80);
+            cls("UIColor"), sel_registerName("colorWithRed:green:blue:alpha:"), 0.0, 0.0, 0.0, 0.66);
         ((void(*)(id, SEL, id))objc_msgSend)(lab, sel_registerName("setBackgroundColor:"), col);
-        id blk = ((id(*)(id, SEL))objc_msgSend)(cls("UIColor"), sel_registerName("blackColor"));
-        ((void(*)(id, SEL, id))objc_msgSend)(lab, sel_registerName("setTextColor:"), blk);
-        id fnt = ((id(*)(id, SEL, double))objc_msgSend)(cls("UIFont"), sel_registerName("systemFontOfSize:"), 8.5);
+        id wht = ((id(*)(id, SEL))objc_msgSend)(cls("UIColor"), sel_registerName("whiteColor"));
+        ((void(*)(id, SEL, id))objc_msgSend)(lab, sel_registerName("setTextColor:"), wht);
+        id fnt = ((id(*)(id, SEL, double))objc_msgSend)(cls("UIFont"), sel_registerName("systemFontOfSize:"), 7.4);
         ((void(*)(id, SEL, id))objc_msgSend)(lab, sel_registerName("setFont:"), fnt);
         ((void(*)(id, SEL, NSInteger))objc_msgSend)(lab, sel_registerName("setNumberOfLines:"), (NSInteger)0);
         ((void(*)(id, SEL, BOOL))objc_msgSend)(lab, sel_registerName("setUserInteractionEnabled:"), NO);
@@ -335,7 +439,7 @@ static void attachOverlay(void) {
 static void beat(void) {
     @autoreleasepool {
         @try {
-            int n = snprintf(gOut, sizeof(gOut), "v3.27 mir=%d sw=%d\n", gMir, mN);
+            int n = snprintf(gOut, sizeof(gOut), "v3.29 mir=%d sw=%d probed=%d\n", gMir, mN, gProbedN);
             if (gMLen > 0 && n < (int)sizeof(gOut) - 8) {
                 int room = (int)sizeof(gOut) - n - 2;
                 int take = gMLen < room ? gMLen : room;
@@ -349,20 +453,17 @@ static void beat(void) {
                 if (s) ((void(*)(id, SEL, id))objc_msgSend)(gLab, sel_registerName("setText:"), s);
             }
         } @catch (NSException *e) {}
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ beat(); });
     }
 }
 
-/* ---------------- boot ---------------- */
 __attribute__((constructor)) static void zBoot(void) {
     @try {
         installDefaultsHooks();
-        installVCViewHooks();
-
+        installVCHooks();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ beat(); });
-
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             @autoreleasepool { gMir = 1; mLog("[!] MIR ON\n"); }
