@@ -10,16 +10,24 @@ jobs:
       - name: install deps
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang llvm git unzip
+          sudo apt-get install -y -qq clang lld llvm git unzip
+          echo "--- lld 位置 ---"
+          which ld64.lld || true
+          ls /usr/bin | grep -i lld || true
           git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
-          ls /tmp/sdks | head -20
 
       - name: build
         run: |
-          SDK=$(ls -d /tmp/sdks/iPhoneOS*.sdk | head -1)
+          SDK=$(ls -d /tmp/sdks/iPhoneOS*.sdk | sort -V | tail -1)
           echo "SDK=$SDK"
-          clang -target arm64-apple-ios13.0 -isysroot "$SDK" \
-            -fobjc-arc -dynamiclib -undefined dynamic_lookup \
+          ls "$SDK" | head -5
+          clang -target arm64-apple-ios13.0 \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=13.0 \
+            -fobjc-arc -dynamiclib \
+            -fuse-ld=lld \
+            -Wl,-undefined,dynamic_lookup \
+            -Wl,-platform_version,ios,13.0,18.0 \
             -o igpremium.dylib igpremium.m
           file igpremium.dylib
           ls -l igpremium.dylib
