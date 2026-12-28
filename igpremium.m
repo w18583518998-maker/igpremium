@@ -1,4 +1,4 @@
-// igpremium v3.19  JSON snippet dump
+// igpremium v3.20  JSON snippet dump (self-contained rect)
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -6,6 +6,18 @@
 #include <string.h>
 #include <strings.h>
 #include <stdio.h>
+
+// ===================== 自带矩形类型（不依赖 CoreGraphics 头） =====================
+typedef struct { double x, y; } ZPoint;
+typedef struct { double width, height; } ZSize;
+typedef struct { ZPoint origin; ZSize size; } ZRect;
+
+static inline ZRect ZMakeRect(double x, double y, double w, double h) {
+    ZRect r;
+    r.origin.x = x; r.origin.y = y;
+    r.size.width = w; r.size.height = h;
+    return r;
+}
 
 // ===================== 日志缓冲 =====================
 static char   gBuf[6000];
@@ -19,7 +31,7 @@ static void L(const char *fmt, ...) {
     vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
     size_t n = strlen(tmp);
-    const size_t KEEP = 1400;           // 只留尾部 1400 字符，保证最新在可见区
+    const size_t KEEP = 1400;
     if (gLen + n + 2 >= sizeof(gBuf)) {
         memmove(gBuf, gBuf + (gLen - KEEP), KEEP);
         gLen = KEEP;
@@ -189,19 +201,22 @@ static void makeOverlay(void) {
     Class vw = NSClassFromString(@"UIView");
     Class la = NSClassFromString(@"UILabel");
     Class fo = NSClassFromString(@"UIFont");
+    Class co = NSClassFromString(@"UIColor");
     if (!wc || !vc || !vw || !la) return;
 
-    CGRect wf = CGRectMake(0, 70, 360, 240);
-    CGRect lf = CGRectMake(4, 4, 352, 232);
+    ZRect wf = ZMakeRect(0, 70, 360, 240);
+    ZRect lf = ZMakeRect(4, 4, 352, 232);
 
-    id w = ((id (*)(id, SEL, CGRect))objc_msgSend)([wc alloc], @selector(initWithFrame:), wf);
+    id w = ((id (*)(id, SEL, ZRect))objc_msgSend)([wc alloc], @selector(initWithFrame:), wf);
+    if (!w) return;
     id rt = ((id (*)(id, SEL))objc_msgSend)([vc alloc], @selector(init));
     ((void (*)(id, SEL, id))objc_msgSend)(w, @selector(setRootViewController:), rt);
 
-    id rv = ((id (*)(id, SEL, CGRect))objc_msgSend)([vw alloc], @selector(initWithFrame:), lf);
-    ((void (*)(id, SEL, id))objc_msgSend)(rt, @selector(setView:), rv);
+    id rv = ((id (*)(id, SEL, ZRect))objc_msgSend)([vw alloc], @selector(initWithFrame:), lf);
+    if (rv) ((void (*)(id, SEL, id))objc_msgSend)(rt, @selector(setView:), rv);
 
-    id lb = ((id (*)(id, SEL, CGRect))objc_msgSend)([la alloc], @selector(initWithFrame:), lf);
+    id lb = ((id (*)(id, SEL, ZRect))objc_msgSend)([la alloc], @selector(initWithFrame:), lf);
+    if (!lb) return;
 
     if (fo) {
         id f = ((id (*)(id, SEL, double))objc_msgSend)(fo, @selector(systemFontOfSize:), 9.5);
@@ -209,9 +224,8 @@ static void makeOverlay(void) {
     }
     ((void (*)(id, SEL, long))objc_msgSend)(lb, @selector(setNumberOfLines:), 0);
 
-    id blk = NSClassFromString(@"UIColor");
-    if (blk) {
-        id bc = ((id (*)(id, SEL, double, double))objc_msgSend)(blk, @selector(colorWithWhite:alpha:), 0.0, 0.95);
+    if (co) {
+        id bc = ((id (*)(id, SEL, double, double))objc_msgSend)(co, @selector(colorWithWhite:alpha:), 0.0, 0.95);
         if (bc) ((void (*)(id, SEL, id))objc_msgSend)(lb, @selector(setTextColor:), bc);
     }
 
@@ -219,7 +233,7 @@ static void makeOverlay(void) {
     ((void (*)(id, SEL, BOOL))objc_msgSend)(w, @selector(setHidden:), NO);
 
     gTV = lb;
-    L("=== igpremium v3.19 ===");
+    L("=== igpremium v3.20 ===");
 }
 
 // ===================== 安装 =====================
@@ -243,7 +257,7 @@ static void installAll(void) {
         if (m) { orig_json = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)hook_json); L("[hook] JSON ok"); }
     }
 
-    L("[ready] v3.19 snippet dump");
+    L("[ready] v3.20 snippet dump");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ dumpVipKeys(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(9 * NSEC_PER_SEC)),
