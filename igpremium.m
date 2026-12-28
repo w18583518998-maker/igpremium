@@ -1,4 +1,4 @@
-// igpremium v3.23  force index-switch on
+// igpremium v3.24  mask switch counter
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -71,21 +71,27 @@ static const char *KS(id o) {
 }
 
 // ===================== 键分类 =====================
-// kGod-switch 这类菜单键（k + 大写字母开头）→ 噪声缓冲
+// kGod-switch 这类菜单键（k + 大写字母）→ 噪声
 static BOOL isMenuKey(const char *k) {
     if (!k || k[0] != 'k') return NO;
     return (k[1] >= 'A' && k[1] <= 'Z');
 }
 
-// 含数字且带 switch 的键 → cheat 索引开关，强制目标
-static BOOL isIndexSwitch(const char *k) {
+// 含 "switch" 的键：UI 勾选状态 + 上限计数来源
+static BOOL isSwitchKey(const char *k) {
     if (!k || !*k) return NO;
-    const char *s = strstr(k, "switch");
-    if (!s) s = strstr(k, "Switch");
-    if (!s) return NO;
-    for (const char *p = k; p < s; p++)
-        if (*p >= '0' && *p <= '9') return YES;
-    return NO;
+    return (strstr(k, "switch") || strstr(k, "Switch")) ? YES : NO;
+}
+
+// 纯数字键：真正的 cheat 开关
+static BOOL isNumKey(const char *k) {
+    if (!k || !*k) return NO;
+    size_t len = 0;
+    for (const char *p = k; *p; p++) {
+        if (*p < '0' || *p > '9') return NO;
+        if (++len > 4) return NO;
+    }
+    return len > 0 ? YES : NO;
 }
 
 static BOOL noise(const char *k) {
@@ -97,14 +103,6 @@ static BOOL noise(const char *k) {
         "AppLovin","applovin","MTGCache","Solarum", NULL
     };
     for (int i = 0; bad[i]; i++) if (strstr(k, bad[i])) return YES;
-    return NO;
-}
-
-// 同一个键只打一次
-static char gSeen[40][28]; static int gSeenN = 0;
-static BOOL seenOnce(const char *k) {
-    for (int i = 0; i < gSeenN; i++) if (strcmp(gSeen[i], k) == 0) return YES;
-    if (gSeenN < 40) { strncpy(gSeen[gSeenN], k, 27); gSeen[gSeenN][27] = 0; gSeenN++; }
     return NO;
 }
 
@@ -148,18 +146,15 @@ static void dumpHit(const char *p, size_t len, int idx, size_t pos) {
     M("[H%d] %s", idx, snip);
 }
 
-// ===================== Hook: 读 UserDefaults =====================
+// ===================== Hook: 读 =====================
 static id (*orig_obj)(id, SEL, NSString *);
 static id hook_obj(id self, SEL _cmd, NSString *key) {
     id v = orig_obj(self, _cmd, key);
     const char *k = KS(key);
     if (!k || !*k) return v;
 
-    if (gForce && isIndexSwitch(k)) {
-        if ([v isKindOfClass:[NSNumber class]] && [(NSNumber *)v boolValue]) return v;
-        if (!seenOnce(k)) M("[F] %s -> 1 (was %s)", k, v ? "0" : "nil");
-        return [NSNumber numberWithBool:YES];
-    }
+    // 计数掩码：switch 键读出来永远是 0
+    if (gForce && isSwitchKey(k)) return [NSNumber numberWithBool:NO];
 
     if (!noise(k)) {
         BOOL menu = isMenuKey(k);
@@ -181,11 +176,7 @@ static long hook_int(id self, SEL _cmd, NSString *key) {
     long v = orig_int(self, _cmd, key);
     const char *k = KS(key);
     if (!k || !*k) return v;
-    if (gForce && isIndexSwitch(k)) {
-        if (v != 0) return v;
-        if (!seenOnce(k)) M("[F] %s -> 1 (i)", k);
-        return 1;
-    }
+    if (gForce && isSwitchKey(k)) return 0;
     if (!noise(k)) {
         if (isMenuKey(k)) N("[Ri] %s = %ld", k, v); else M("[Ri] %s = %ld", k, v);
     }
@@ -197,26 +188,18 @@ static BOOL hook_bool(id self, SEL _cmd, NSString *key) {
     BOOL v = orig_bool(self, _cmd, key);
     const char *k = KS(key);
     if (!k || !*k) return v;
-    if (gForce && isIndexSwitch(k)) {
-        if (v) return v;
-        if (!seenOnce(k)) M("[F] %s -> 1 (b)", k);
-        return YES;
-    }
+    if (gForce && isSwitchKey(k)) return NO;
     if (!noise(k)) {
         if (isMenuKey(k)) N("[Rf] %s = %d", k, (int)v); else M("[Rf] %s = %d", k, (int)v);
     }
     return v;
 }
 
-// ===================== Hook: 写 UserDefaults =====================
+// ===================== Hook: 写（原样放行，不覆盖） =====================
 static void (*orig_setobj)(id, SEL, id, NSString *);
 static void hook_setobj(id self, SEL _cmd, id v, NSString *key) {
     const char *k = KS(key);
     if (k && *k && !noise(k) && !isMenuKey(k)) M("[W] obj %s", k);
-    if (gForce && k && isIndexSwitch(k)) {
-        orig_setobj(self, _cmd, [NSNumber numberWithBool:YES], key);
-        return;
-    }
     orig_setobj(self, _cmd, v, key);
 }
 
@@ -226,7 +209,6 @@ static void hook_setbool(id self, SEL _cmd, BOOL v, NSString *key) {
     if (k && *k && !noise(k)) {
         if (isMenuKey(k)) N("[Wf] %s = %d", k, (int)v); else M("[Wf] %s = %d", k, (int)v);
     }
-    if (gForce && k && isIndexSwitch(k)) { orig_setbool(self, _cmd, YES, key); return; }
     orig_setbool(self, _cmd, v, key);
 }
 
@@ -236,7 +218,6 @@ static void hook_setint(id self, SEL _cmd, long v, NSString *key) {
     if (k && *k && !noise(k)) {
         if (isMenuKey(k)) N("[Wi] %s = %ld", k, v); else M("[Wi] %s = %ld", k, v);
     }
-    if (gForce && k && isIndexSwitch(k)) { orig_setint(self, _cmd, 1, key); return; }
     orig_setint(self, _cmd, v, key);
 }
 
@@ -257,7 +238,7 @@ static id hook_json(id self, SEL _cmd, NSData *d, NSJSONReadingOptions opt, NSEr
     return r;
 }
 
-// ===================== Hook: 所有弹窗文案 =====================
+// ===================== Hook: 弹窗 =====================
 static id (*orig_alertInit)(id, SEL, NSString *, NSString *, long);
 static id hook_alertInit(id self, SEL _cmd, NSString *title, NSString *msg, long style) {
     const char *t = KS(title), *m = KS(msg);
@@ -265,18 +246,11 @@ static id hook_alertInit(id self, SEL _cmd, NSString *title, NSString *msg, long
     return orig_alertInit(self, _cmd, title, msg, style);
 }
 
-static id (*orig_alertCls)(id, SEL, NSString *, NSString *, long);
-static id hook_alertCls(id self, SEL _cmd, NSString *title, NSString *msg, long style) {
-    const char *t = KS(title), *m = KS(msg);
-    if (*t || *m) M("[U2] %s | %s", t, m);
-    return orig_alertCls(self, _cmd, title, msg, style);
-}
-
 // ===================== 会员键扫描 =====================
 static void dumpVipKeys(void) {
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
     NSDictionary *all = [u dictionaryRepresentation];
-    M("[dump] keys=%lu force=%d", (unsigned long)[all count], gForce);
+    M("[dump] keys=%lu mask=%d", (unsigned long)[all count], gForce);
     int n = 0;
     for (NSString *k in all) {
         const char *ck = [k UTF8String];
@@ -292,6 +266,23 @@ static void dumpVipKeys(void) {
         if (++n >= 8) break;
     }
     if (n == 0) M("[dump] no member key");
+}
+
+// 把上一版污染的 switch 值清成 0，恢复初始状态
+static void cleanSwitch(void) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    NSDictionary *all = [u dictionaryRepresentation];
+    int c = 0;
+    for (NSString *k in all) {
+        const char *ck = [k UTF8String];
+        if (!ck || noise(ck) || isMenuKey(ck)) continue;
+        if (!isSwitchKey(ck)) continue;
+        id v = all[k];
+        if ([v isKindOfClass:[NSNumber class]] && [(NSNumber *)v boolValue]) {
+            [u setBool:NO forKey:k]; c++;
+        }
+    }
+    if (c) { [u synchronize]; M("[clean] reset %d switch", c); }
 }
 
 // ===================== 浮层 =====================
@@ -338,7 +329,7 @@ static void attachOverlay(void) {
 
     ((void (*)(id, SEL, BOOL))objc_msgSend)(lb, @selector(setUserInteractionEnabled:), NO);
 
-    NSString *ph = @"=== igpremium v3.23 ===\n[wait] force in 20s";
+    NSString *ph = @"=== igpremium v3.24 ===";
     ((void (*)(id, SEL, id))objc_msgSend)(lb, @selector(setText:), ph);
 
     ((void (*)(id, SEL, id))objc_msgSend)(w, @selector(addSubview:), lb);
@@ -390,40 +381,28 @@ static void installHooks(void) {
 
     Class ac = NSClassFromString(@"UIAlertController");
     if (ac) {
-        SEL s1 = @selector(initWithTitle:message:preferredStyle:);
-        Method m1 = class_getInstanceMethod(ac, s1);
-        if (m1) { orig_alertInit = (void *)method_getImplementation(m1); method_setImplementation(m1, (IMP)hook_alertInit); M("[hook] alert init"); }
-
-        SEL s2 = NSSelectorFromString(@"+alertControllerWithTitle:message:preferredStyle:");
-        (void)s2;
-        Method m2 = class_getClassMethod(ac, @selector(initWithTitle:message:preferredStyle:));
-        (void)m2;
-
-        // 类方法 hook：走 object_getClass
-        Class meta = object_getClass(ac);
-        if (meta) {
-            Method m3 = class_getInstanceMethod(meta, @selector(alertControllerWithTitle:message:preferredStyle:));
-            if (m3) { orig_alertCls = (void *)method_getImplementation(m3); method_setImplementation(m3, (IMP)hook_alertCls); M("[hook] alert cls"); }
-        }
+        Method m1 = class_getInstanceMethod(ac, @selector(initWithTitle:message:preferredStyle:));
+        if (m1) { orig_alertInit = (void *)method_getImplementation(m1); method_setImplementation(m1, (IMP)hook_alertInit); M("[hook] alert"); }
     }
 
-    M("[ready] v3.23");
+    M("[ready] v3.24");
 }
 
 static void boot(void) {
     installHooks();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ dumpVipKeys(); });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ dumpVipKeys(); });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20.0 * NSEC_PER_SEC)),
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        gForce = 1;
-        M("[!] FORCE MODE ON");
+        cleanSwitch();
         dumpVipKeys();
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(32.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ dumpVipKeys(); });
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        gForce = 1;
+        M("[!] MASK ON  switch counter -> 0");
+        dumpVipKeys();
+    });
 }
 
 static void heartbeat(void) {
@@ -438,9 +417,9 @@ static void heartbeat(void) {
 }
 
 __attribute__((constructor)) static void ctor(void) {
-    M("[ctor] v3.23 loaded");
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+    M("[ctor] v3.24 loaded");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ boot(); });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ heartbeat(); });
 }
